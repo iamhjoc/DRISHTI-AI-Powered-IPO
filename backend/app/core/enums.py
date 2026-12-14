@@ -1,0 +1,45 @@
+from enum import Enum, IntEnum
+
+
+class ClaimStatus(str, Enum):
+    DRAFT = "DRAFT"
+    PENDING_AUDIT = "PENDING_AUDIT"
+    VERIFIED = "VERIFIED"
+    FAILED = "FAILED"
+    ESCALATED = "ESCALATED"
+
+
+class SourceTier(IntEnum):
+    RHP = 1
+    EXCHANGE_ISSUER_LM = 2
+    ANCHOR = 3
+    INVESTMENT_POLICY = 4
+    PUBLIC_SNAPSHOT = 5
+    PRIOR_NOTE = 6
+
+
+class Severity(str, Enum):
+    CRITICAL = "CRITICAL"
+    NON_CRITICAL = "NON_CRITICAL"
+
+
+class ExceptionCategory(str, Enum):
+    MISSING_FIELD = "MISSING_FIELD"
+    SOURCE_CONFLICT = "SOURCE_CONFLICT"
+    STALE_SNAPSHOT = "STALE_SNAPSHOT"
+    LOW_CONFIDENCE_OCR = "LOW_CONFIDENCE_OCR"
+    POLICY_BREACH = "POLICY_BREACH"
+    AUDIT_ESCALATION = "AUDIT_ESCALATION"
+
+
+class PolicyResult(str, Enum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    CONDITIONAL = "CONDITIONAL"
+    MANUAL_REVIEW = "MANUAL_REVIEW"
+
+
+class ClaimTag(str, Enum):
+    EXTRACTED = "EXTRACTED"
+    CALCULATED = "CALCULATED"
+    AI_SYNTHESIS = "AI_SYNTHESIS"
