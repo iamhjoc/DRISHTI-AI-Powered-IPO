@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --au-navy: #0f2744;
+    --au-navy-deep: #091a30;
+    --au-plum: #4c1d4b;
+    --au-gold: #c28e2b;
+  }
+
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Single-row accessible tablist with non-color underline indicator (WCAG 1.4.1) */
+.drishti-tablist {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.drishti-tablist::-webkit-scrollbar {
+  display: none;
+}
+.drishti-tab {
+  position: relative;
+  flex: none;
+}
+.drishti-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  border-block-end: 3px solid #0f2744;
+}

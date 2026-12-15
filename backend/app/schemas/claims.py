@@ -67,6 +67,13 @@ class ClaimOut(BaseModel):
     failure_reason: Optional[str] = None
     citations: list[Citation]
     confidence: float
+    value: Optional[Any] = None
+    unit: Optional[str] = None
+    period: Optional[str] = None
+    calc_lineage: Optional[CalcLineage] = None
+    scope: Optional[str] = None
+    metric_key: Optional[str] = None
+    created_at: Optional[str] = None
 
 
 class AuditVerdict(BaseModel):

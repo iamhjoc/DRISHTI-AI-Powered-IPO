@@ -5,4 +5,10 @@ sqlalchemy>=2.0
 networkx>=3.2
 pytest>=8
 httpx>=0.27
-# Phase 1+: pymupdf pdfplumber pytesseract rapidocr-onnxruntime openpyxl python-docx reportlab langgraph
+pymupdf>=1.24
+pdfplumber>=0.11
+rapidocr-onnxruntime>=1.3
+langgraph>=0.2
+openpyxl>=3.1
+python-docx>=1.1
+reportlab>=4.1

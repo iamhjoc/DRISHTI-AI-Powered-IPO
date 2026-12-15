@@ -139,6 +139,15 @@ class AuditEvent(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
 
 
+class EntityGraphRecord(Base):
+    __tablename__ = "entity_graphs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id)
+    case_id: Mapped[str] = mapped_column(ForeignKey("case_files.id"))
+    graph_json: Mapped[str] = mapped_column(Text)
+    anomalies_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
 # Invariant 5: audit_events is append-only at ORM level.
 @event.listens_for(AuditEvent, "before_update")
 def _no_update(mapper, connection, target):  # pragma: no cover - exercised in tests
