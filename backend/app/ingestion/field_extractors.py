@@ -30,7 +30,7 @@ def _excerpt(text: str, m: re.Match, pad: int = 50) -> str:
 def extract_fields(page_number: int, text: str, confidence: float = 0.95) -> list[Extracted]:
     out: list[Extracted] = []
     t = text
-    for m in re.finditer(rf"Price\s+Band[^.\n]*?{CUR}\s*{NUM}\s*(?:to|-|–)\s*(?:{CUR}\s*)?{NUM}", t, re.I):
+    for m in re.finditer(rf"Price\s+(?:Band|Range)[^.\n]*?{CUR}\s*{NUM}\s*(?:to|-|–)\s*(?:{CUR}\s*)?{NUM}", t, re.I):
         ex = _excerpt(t, m)
         out.append(Extracted("price_band_floor", _n(m.group(1)), "INR_per_share", "IPO", page_number, ex, confidence))
         out.append(Extracted("price_band_cap", _n(m.group(2)), "INR_per_share", "IPO", page_number, ex, confidence))

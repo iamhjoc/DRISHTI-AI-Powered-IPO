@@ -1,5 +1,14 @@
 import { useState, type FormEvent } from 'react';
-import { AlertOctagon, CheckCircle2, Edit3, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  AlertOctagon,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Edit3,
+  FileSearch,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
 import type {
   DocumentItem,
   ExceptionItem,
@@ -33,6 +42,7 @@ interface ExceptionsOverrideTabProps {
     rationale: string;
   }) => Promise<void>;
   onRegenerateDeliverables: () => Promise<void>;
+  onInspectDocPage?: (docId: string, page: number) => void;
 }
 
 export function ExceptionsOverrideTab({
@@ -43,6 +53,7 @@ export function ExceptionsOverrideTab({
   onResolveException,
   onCreateOverride,
   onRegenerateDeliverables,
+  onInspectDocPage,
 }: ExceptionsOverrideTabProps) {
   const [selectedExcId, setSelectedExcId] = useState<string | null>(null);
   const [resReviewer, setResReviewer] = useState('dcm_analyst_priya');
@@ -54,8 +65,8 @@ export function ExceptionsOverrideTab({
   // Manual field override form
   const [ovrTargetType, setOvrTargetType] = useState('fact_field');
   const [ovrField, setOvrField] = useState('price_band_cap');
-  const [ovrOldVal, setOvrOldVal] = useState('486');
-  const [ovrNewVal, setOvrNewVal] = useState('480');
+  const [ovrOldVal, setOvrOldVal] = useState('');
+  const [ovrNewVal, setOvrNewVal] = useState('');
   const [ovrReviewer, setOvrReviewer] = useState('dcm_head_reviewer');
   const [ovrRationale, setOvrRationale] = useState('');
   const [creatingOvr, setCreatingOvr] = useState(false);
@@ -66,6 +77,15 @@ export function ExceptionsOverrideTab({
   const resolvedExceptions = exceptions.filter((e) => e.status === 'RESOLVED');
   const activeExc = exceptions.find((e) => e.id === selectedExcId) ?? openExceptions[0] ?? null;
 
+  const excSummary = workbench?.exception_summary;
+  const conflictGroups = excSummary?.conflict_groups ?? [];
+  const missingCritical = excSummary?.missing_fields_breakdown?.critical ?? [];
+  const missingNonCritical = excSummary?.missing_fields_breakdown?.non_critical ?? [];
+  const staleSnapshots = excSummary?.stale_snapshots ?? [];
+  const lowConfOcr = excSummary?.low_confidence_ocr ?? [];
+  const stubNegFlags = excSummary?.stub_and_negative_calc_flags ?? [];
+  const policyNonPass = excSummary?.policy_non_pass_items ?? [];
+
   function prefillFromException(exc: ExceptionItem) {
     setSelectedExcId(exc.id);
     const det = exc.details ?? {};
@@ -73,7 +93,7 @@ export function ExceptionsOverrideTab({
       const values = (det.values as Array<{ value?: unknown }>) ?? [];
       const conflictField =
         typeof det.conflict_key === 'string' ? det.conflict_key.split('|')[0] : 'conflict';
-      setResValue(values[0]?.value !== undefined ? String(values[0].value) : '480');
+      setResValue(values[0]?.value !== undefined ? String(values[0].value) : '');
       setResCreateOverride(true);
       setResRationale(`Resolved ${conflictField} in favor of Tier 1 RHP authority.`);
     } else if (exc.category === 'LOW_CONFIDENCE_OCR') {
@@ -181,6 +201,245 @@ export function ExceptionsOverrideTab({
             {actionMsg}
           </div>
         )}
+      </div>
+
+      {/* Four Conflict Groups & Reference Anomalies (Always Visible; UNRESOLVED Unless Reviewer Acts With Rationale) */}
+      <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-900">
+              <AlertTriangle className="h-4 w-4 text-amber-700" />
+              Source Conflict Groups &amp; Reference Anomalies ({conflictGroups.length})
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-600">
+              All four conflict groups remain visible and <strong>UNRESOLVED</strong> until a human
+              reviewer records an explicit resolution rationale (original records are never
+              overwritten).
+            </p>
+          </div>
+        </div>
+
+        {conflictGroups.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            Run <strong>Scan 6-Tier Conflicts</strong> in Tab 1 to inspect detected source
+            conflict groups.
+          </p>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {conflictGroups.map((cg) => {
+              const matchingExc = exceptions.find((e) => e.id === cg.exception_id);
+              return (
+                <div
+                  key={cg.exception_id}
+                  className={`rounded-md border p-3 text-xs ${
+                    cg.unresolved
+                      ? 'border-amber-300 bg-amber-50/40'
+                      : 'border-emerald-300 bg-emerald-50/30'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-mono text-[11px] font-bold text-slate-900">
+                      {cg.conflict_group}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge label={cg.severity} />
+                      <StatusBadge
+                        label={cg.unresolved ? 'UNRESOLVED' : 'RESOLVED'}
+                        tone={cg.unresolved ? 'OPEN' : 'RESOLVED'}
+                      />
+                    </div>
+                  </div>
+                  <p className="mt-1 font-semibold text-slate-800">{cg.label}</p>
+                  <p className="mt-1 text-[11px] text-slate-700">{cg.description}</p>
+                  {cg.resolution_rationale ? (
+                    <p className="mt-1.5 text-[11px] text-emerald-800">
+                      <strong>Resolved by {cg.resolved_by ?? 'reviewer'}:</strong>{' '}
+                      {cg.resolution_rationale}
+                    </p>
+                  ) : (
+                    matchingExc &&
+                    matchingExc.status === 'OPEN' && (
+                      <button
+                        type="button"
+                        onClick={() => prefillFromException(matchingExc)}
+                        className="mt-2 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0f2744] hover:bg-slate-100 cursor-pointer"
+                      >
+                        Select to Resolve With Rationale
+                      </button>
+                    )
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Categorized Governance Exceptions: Missing, Stale, OCR, Stub Guards & Policy Non-Pass */}
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 text-xs">
+        <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2">
+          <div className="flex items-center justify-between">
+            <h4 className="font-bold text-slate-900">Missing Fields (Critical vs Non-Critical)</h4>
+            <StatusBadge
+              label={`${missingCritical.length} CRIT / ${missingNonCritical.length} NON-CRIT`}
+              tone={missingCritical.length > 0 ? 'CRITICAL' : 'PASS'}
+            />
+          </div>
+          {missingCritical.length + missingNonCritical.length === 0 ? (
+            <p className="text-slate-500">No missing field exceptions logged.</p>
+          ) : (
+            <ul className="space-y-1 max-h-40 overflow-y-auto">
+              {[...missingCritical, ...missingNonCritical].map((m, idx) => (
+                <li key={idx} className="rounded border border-slate-200 bg-slate-50 p-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono font-semibold text-slate-900">
+                      {String(m.field ?? 'field')}
+                    </span>
+                    <StatusBadge label={String(m.severity ?? 'NON_CRITICAL')} />
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">{String(m.description ?? '')}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2">
+          <div className="flex items-center justify-between">
+            <h4 className="inline-flex items-center gap-1 font-bold text-slate-900">
+              <Clock className="h-3.5 w-3.5 text-amber-700" />
+              Stale Snapshots (Retrieval Timestamp)
+            </h4>
+            <StatusBadge
+              label={`${staleSnapshots.length} STALE`}
+              tone={staleSnapshots.length > 0 ? 'STALE' : 'FRESH'}
+            />
+          </div>
+          {staleSnapshots.length === 0 ? (
+            <p className="text-slate-500">No stale (&gt;24h) Tier 5 market snapshots detected.</p>
+          ) : (
+            <ul className="space-y-1.5 max-h-40 overflow-y-auto">
+              {staleSnapshots.map((s, idx) => (
+                <li key={idx} className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-950">
+                  <div className="font-semibold">{String(s.filename ?? 'Snapshot')}</div>
+                  <div className="font-mono text-[10px]">
+                    Retrieval TS: {String(s.retrieval_ts ?? 'MISSING')} — Warning: stale snapshot (&gt;24h)
+                  </div>
+                  {Boolean(s.non_reliance_caveat) && (
+                    <p className="mt-0.5 text-[11px]">{String(s.non_reliance_caveat)}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2">
+          <div className="flex items-center justify-between">
+            <h4 className="font-bold text-slate-900">Low-Confidence / Scanned OCR Excerpts</h4>
+            <StatusBadge
+              label={`${lowConfOcr.length} OCR`}
+              tone={lowConfOcr.length > 0 ? 'MANUAL_REVIEW' : 'PASS'}
+            />
+          </div>
+          {lowConfOcr.length === 0 ? (
+            <p className="text-slate-500">No low-confidence or scanned OCR alerts logged.</p>
+          ) : (
+            <ul className="space-y-1.5 max-h-40 overflow-y-auto">
+              {lowConfOcr.map((oc, idx) => {
+                const matchedDoc =
+                  documents.find((d) => d.doc_id === oc.doc_id) ??
+                  documents.find((d) => d.filename === oc.source_file);
+                const pageNum =
+                  Array.isArray(oc.ocr_pages) && oc.ocr_pages.length > 0
+                    ? oc.ocr_pages[0]
+                    : Number(String(oc.page_or_section ?? '').match(/\d+/)?.[0] ?? 1);
+                return (
+                  <li key={idx} className="rounded border border-slate-200 bg-slate-50 p-2">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-semibold text-slate-900 truncate">
+                        {oc.source_file ?? 'Document'} ({oc.page_or_section ?? 'p.1'})
+                      </span>
+                      {matchedDoc && matchedDoc.filename.toLowerCase().endsWith('.pdf') && onInspectDocPage && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectDocPage(matchedDoc.doc_id, pageNum)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#0f2744] hover:bg-slate-100 cursor-pointer"
+                        >
+                          <FileSearch className="h-3 w-3" />
+                          Page Image
+                        </button>
+                      )}
+                    </div>
+                    {oc.raw_excerpt && (
+                      <p className="mt-0.5 italic text-[11px] text-slate-700 line-clamp-2">
+                        &ldquo;{oc.raw_excerpt}&rdquo;
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2 md:col-span-1">
+          <div className="flex items-center justify-between">
+            <h4 className="font-bold text-slate-900">Stub &amp; Negative-Denominator Guards</h4>
+            <StatusBadge
+              label={`${stubNegFlags.length} GUARDED`}
+              tone={stubNegFlags.length > 0 ? 'MANUAL_REVIEW' : 'PASS'}
+            />
+          </div>
+          {stubNegFlags.length === 0 ? (
+            <p className="text-slate-500">No unsupported stub or negative denominator flags.</p>
+          ) : (
+            <ul className="space-y-1 max-h-40 overflow-y-auto">
+              {stubNegFlags.map((sg, idx) => (
+                <li key={idx} className="rounded border border-slate-200 bg-slate-50 p-2">
+                  <div className="font-mono text-[11px] font-semibold text-slate-900">
+                    {String(sg.kind ?? 'GUARD')} · {String(sg.period ?? sg.metric ?? sg.flag ?? '')}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    {String(sg.guard ?? sg.detail ?? '')}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2 md:col-span-2">
+          <div className="flex items-center justify-between">
+            <h4 className="font-bold text-slate-900">
+              Policy Breached / Conditional / Manual Review Items
+            </h4>
+            <StatusBadge
+              label={`${policyNonPass.length} FLAGGED`}
+              tone={policyNonPass.length > 0 ? 'MANUAL_REVIEW' : 'PASS'}
+            />
+          </div>
+          {policyNonPass.length === 0 ? (
+            <p className="text-slate-500">No Breached, Conditional, or Manual Review policy items.</p>
+          ) : (
+            <div className="max-h-40 overflow-y-auto space-y-1.5">
+              {policyNonPass.map((pi, idx) => (
+                <div key={idx} className="rounded border border-slate-200 bg-slate-50 p-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-semibold text-slate-900">
+                      {pi.id} — {pi.title}
+                    </span>
+                    <StatusBadge label={pi.status_label} tone={pi.status} />
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600">
+                    {pi.clause_citation} · Threshold: {pi.threshold} · Observed: {pi.observed}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-700">{pi.reason}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Escalated Claims Notice (never silently promoted to VERIFIED) */}

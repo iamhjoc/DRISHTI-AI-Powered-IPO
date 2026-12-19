@@ -92,7 +92,7 @@ class LLMAdapter:
         key = os.getenv("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("missing GEMINI_API_KEY")
-        model = self.model or "gemini-2.0-flash"
+        model = self.model or os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.1-flash-lite"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
         r = httpx.post(
             url,

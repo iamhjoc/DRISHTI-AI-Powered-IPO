@@ -120,6 +120,12 @@ def _enrich_policy_request_from_db(db: Session, case_id: str, body: PolicyEvalRe
             ocr_tokens.extend(details.get("tokens") or [])
         elif exc.category == ExceptionCategory.SOURCE_CONFLICT.value and details.get("field"):
             conflict_fields.add(details["field"])
+        elif (
+            exc.category == ExceptionCategory.POLICY_BREACH.value
+            and details.get("conflict_group") == "GROUP_3_LEGAL_VS_NO_DEVIATION"
+            and details.get("field")
+        ):
+            conflict_fields.add(details["field"])
     req.unresolved_conflict_fields = sorted(conflict_fields)
 
     overrides = list(
@@ -175,7 +181,7 @@ def evaluate_case_policy(case_id: str, body: PolicyEvalRequest, db: Session = De
             )
         )
     }
-    for rule in report.rules:
+    for rule in (*report.rules, *report.qualitative_checks):
         if rule.status == PolicyResult.FAIL and rule.rule_id not in existing_breaches:
             db.add(
                 ExceptionItem(
@@ -186,7 +192,7 @@ def evaluate_case_policy(case_id: str, body: PolicyEvalRequest, db: Session = De
                     details_json=json.dumps({"rule_id": rule.rule_id, "observed": rule.observed_display}),
                 )
             )
-    for exp in report.exposure_checks:
+    for exp in (*report.exposure_checks, *report.regulatory_checks, *report.internal_limit_checks):
         exp_key = f"EXPOSURE_{exp.limit_name}"
         if exp.status == PolicyResult.FAIL and exp_key not in existing_breaches:
             db.add(

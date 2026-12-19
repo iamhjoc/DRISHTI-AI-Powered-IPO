@@ -21,8 +21,10 @@ export interface CaseSummary {
 export interface DocumentItem {
   doc_id: string;
   filename: string;
+  document_type?: string | null;
   sha256: string;
   tier: number;
+  tier_label?: string | null;
   source_owner: string | null;
   confidentiality_level: string;
   version_date?: string | null;
@@ -32,16 +34,20 @@ export interface DocumentItem {
   ocr_pages?: number[];
   is_stale?: boolean;
   is_synthetic?: boolean;
+  is_reference_only?: boolean;
+  non_reliance_caveat?: string | null;
 }
 
 export interface FactItem {
   id: string;
   doc_id?: string | null;
+  field_name?: string;
   field: string;
   value: unknown;
   unit: string | null;
   period: string | null;
   source_file: string;
+  page_or_section?: string;
   page_number: number | null;
   section_id?: string | null;
   raw_excerpt: string;
@@ -49,6 +55,7 @@ export interface FactItem {
   confidence: number;
   validation_status?: string;
   criticality?: string;
+  tier?: number | null;
 }
 
 export interface Citation {
@@ -87,6 +94,7 @@ export interface ClaimItem {
   period?: string | null;
   calc_lineage?: CalcLineage | null;
   scope?: string | null;
+  provenance_label?: string | null;
   metric_key?: string | null;
   created_at?: string | null;
 }
@@ -185,6 +193,7 @@ export interface PolicyRuleResult {
   title: string;
   clause_citation: string;
   status: PolicyResult;
+  status_label?: string | null;
   threshold_display: string;
   observed_display: string;
   ocr_gated: boolean;
@@ -196,7 +205,10 @@ export interface PolicyRuleResult {
 
 export interface ExposureCheckResult {
   limit_name: string;
+  category?: string;
+  clause_citation?: string | null;
   status: PolicyResult;
+  status_label?: string | null;
   existing_cr: number;
   proposed_cr: number;
   post_deal_exposure_cr: CalcResult;
@@ -207,9 +219,39 @@ export interface ExposureCheckResult {
 }
 
 export interface PolicyEvalReport {
+  issue_mode?: 'MAINBOARD' | 'SME';
   overall_status: PolicyResult;
+  overall_status_label?: string | null;
   rules: PolicyRuleResult[];
   exposure_checks: ExposureCheckResult[];
+  regulatory_checks?: ExposureCheckResult[];
+  internal_limit_checks?: ExposureCheckResult[];
+  qualitative_checks?: PolicyRuleResult[];
+  stop_loss_monitoring?: {
+    clause_citation?: string;
+    stop_loss_pct: number;
+    acquisition_price: number | null;
+    stop_loss_buffer_per_share: number | null;
+    stop_loss_trigger_price: number | null;
+    mat_utilization_threshold_pct: number;
+    mat_drawdown_pct: number;
+    mat_trigger_price: number | null;
+    current_utilization_pct: number;
+    mat_triggered: boolean;
+    escalate_to: string;
+    rule_text: string;
+  } | null;
+  approval_routing?: {
+    issue_mode: 'MAINBOARD' | 'SME';
+    clause_citation?: string;
+    recommending_committee: string;
+    committee_members: string[];
+    final_approver: string;
+    deviation_required: boolean;
+    deviation_power: string;
+    alternate_authority: string;
+    routing_summary: string;
+  } | null;
   manual_review_rules: string[];
   failed_rules: string[];
   conditional_rules: string[];
@@ -267,10 +309,74 @@ export interface WorkbenchSummary {
   anchor_info: {
     timing?: { value: unknown; provenance: string } | null;
     documents: DocumentItem[];
+    allocations?: Array<Record<string, unknown>>;
+    summary?: Record<string, unknown> | null;
   };
   financial_report: Record<string, unknown> | null;
+  financial_periods?: Array<{
+    period: string;
+    months: number;
+    days_in_period?: number | null;
+    is_annualised?: boolean | null;
+    revenue?: number | null;
+    ebitda?: number | null;
+    pat?: number | null;
+    diluted_eps?: number | null;
+  }>;
   valuation_report: Record<string, unknown> | null;
   policy_report: PolicyEvalReport | null;
+  market_snapshot?: {
+    gmp_inr?: number | null;
+    gmp_pct?: number | null;
+    subscription?: Record<string, unknown> | null;
+    source?: string;
+    filename?: string | null;
+    retrieval_ts?: string | null;
+    is_stale?: boolean;
+    non_reliance_caveat?: string;
+    urls?: string[];
+  } | null;
+  exception_summary?: {
+    summary?: Record<string, unknown>;
+    missing_fields_breakdown?: {
+      critical: Array<Record<string, unknown>>;
+      non_critical: Array<Record<string, unknown>>;
+    };
+    stale_snapshots?: Array<Record<string, unknown>>;
+    low_confidence_ocr?: Array<{
+      kind?: string;
+      field_name?: string;
+      doc_id?: string;
+      source_file?: string;
+      page_or_section?: string;
+      confidence?: number;
+      raw_excerpt?: string;
+      ocr_pages?: number[];
+    }>;
+    stub_and_negative_calc_flags?: Array<Record<string, unknown>>;
+    policy_non_pass_items?: Array<{
+      kind: string;
+      id: string;
+      title: string;
+      status: string;
+      status_label: string;
+      threshold: string;
+      observed: string;
+      clause_citation: string;
+      reason: string;
+    }>;
+    conflict_groups?: Array<{
+      exception_id: string;
+      conflict_group: string;
+      label: string;
+      severity: string;
+      status: 'OPEN' | 'RESOLVED';
+      unresolved: boolean;
+      description: string;
+      resolution_rationale?: string | null;
+      resolved_by?: string | null;
+    }>;
+  } | null;
   escalated_claims: Array<{
     id: string;
     owner_agent: string;
@@ -286,6 +392,7 @@ export interface WorkbenchSummary {
     ic_note_pdf: string;
     exceptions_json: string;
     exceptions_xlsx: string;
+    exceptions_pdf?: string;
     audit_json: string;
     audit_csv: string;
   };

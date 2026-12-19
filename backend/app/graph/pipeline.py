@@ -52,12 +52,12 @@ def build_pipeline_graph(db: Session, cfg: PipelineRunConfig, llm: LLMAdapter):
 
     def node_01_discovery(state: PipelineState) -> dict[str, Any]:
         with db_lock:
-            res = run_agent_01_discovery(db, state["case_id"])
+            res = run_agent_01_discovery(db, state["case_id"], cfg)
         return {"trace": ["agent_01_discovery"], "claim_ids": res["claim_ids"], "issue_meta": res["issue_meta"]}
 
     def node_02_extractor(state: PipelineState) -> dict[str, Any]:
         with db_lock:
-            res = run_agent_02_extractor(db, state["case_id"])
+            res = run_agent_02_extractor(db, state["case_id"], cfg)
         return {"trace": ["agent_02_extractor"], "claim_ids": res["claim_ids"], "missing_fields": res["missing_fields"]}
 
     def node_03_financial(state: PipelineState) -> dict[str, Any]:
@@ -72,13 +72,16 @@ def build_pipeline_graph(db: Session, cfg: PipelineRunConfig, llm: LLMAdapter):
 
     def node_05_policy(state: PipelineState) -> dict[str, Any]:
         with db_lock:
-            # Compute cap market cap from issue_meta if valuation ran concurrently
+            # Compute cap market cap from issue_meta if valuation ran concurrently and pre_issue_shares is known
             val_rep = state.get("val_report")
             if val_rep is None and state.get("issue_meta", {}).get("price_band_cap"):
-                cap = float(state["issue_meta"]["price_band_cap"])
-                fresh = float(state["issue_meta"].get("fresh_issue_size_mn") or 0.0)
-                shares = cfg.pre_issue_shares_mn + (fresh / cap if cap > 0 else 0.0)
-                val_rep = {"cap": {"market_cap_cr": {"unrounded_value": (cap * shares) / 10.0}, "price_per_share": cap}}
+                from ..ingestion.registry import is_synthetic_case
+                pre_shares = cfg.pre_issue_shares_mn if cfg.pre_issue_shares_mn is not None else (50.0 if is_synthetic_case(db, state["case_id"]) else None)
+                if pre_shares is not None:
+                    cap = float(state["issue_meta"]["price_band_cap"])
+                    fresh = float(state["issue_meta"].get("fresh_issue_size_mn") or 0.0)
+                    shares = pre_shares + (fresh / cap if cap > 0 else 0.0)
+                    val_rep = {"cap": {"market_cap_cr": {"unrounded_value": (cap * shares) / 10.0}, "price_per_share": cap}}
             res = run_agent_05_policy(db, state["case_id"], cfg, val_rep)
         return {"trace": ["agent_05_policy"], "claim_ids": res["claim_ids"], "policy_report": res["report"]}
 
@@ -104,7 +107,7 @@ def build_pipeline_graph(db: Session, cfg: PipelineRunConfig, llm: LLMAdapter):
         with db_lock:
             res = run_bear_challenger(
                 db, state["case_id"], state.get("val_report"), state.get("policy_report"),
-                state.get("detective_res", {}), llm,
+                state.get("detective_res", {}), llm, fin_report=state.get("fin_report"),
             )
         return {"trace": ["bear_challenger"], "claim_ids": res["claim_ids"], "bear_res": res}
 
@@ -169,6 +172,7 @@ def build_pipeline_graph(db: Session, cfg: PipelineRunConfig, llm: LLMAdapter):
                 state.get("policy_report"),
                 state.get("detective_res", {}),
                 state.get("sent_res", {}),
+                fin_report=state.get("fin_report"),
             )
         return {"trace": ["chair_reconciler"], "dissent_ids": dissents}
 
@@ -224,6 +228,8 @@ def run_pipeline(db: Session, case_id: str, cfg: PipelineRunConfig | None = None
     llm = LLMAdapter(provider=cfg.llm_provider)
     record_event(db, actor="pipeline_orchestrator", event_type="PIPELINE_STARTED", case_id=case_id,
                  payload={"llm_provider": cfg.llm_provider,
+                          "issue_mode": cfg.issue_mode,
+                          "is_tech_led": cfg.is_tech_led,
                           "seed_repairable_error": cfg.seed_repairable_error,
                           "seed_unrepairable_error": cfg.seed_unrepairable_error})
 

@@ -10,7 +10,52 @@ from datetime import timedelta
 from pathlib import Path
 import pymupdf
 from ..core.enums import SourceTier
+from ..engines.calc_valuation import PeerMultiple
+from ..engines.policy_engine import ExposureLimitsInput, PolicyEvalRequest
 from .registry import utcnow
+
+# Synthetic fallback constants isolated strictly to synthetic fixture cases (never used in clean/real cases).
+SYNTHETIC_FIXTURE_PEERS = [
+    PeerMultiple(name="DataPatterns", peer_group="narrow", pe=48.0, pb=8.5, ev_ebitda=32.0),
+    PeerMultiple(name="ParasDefence", peer_group="narrow", pe=56.0, pb=7.5, ev_ebitda=36.0),
+    PeerMultiple(name="ZenTech", peer_group="narrow", pe=52.0, pb=9.5, ev_ebitda=34.0),
+    PeerMultiple(name="BEL", peer_group="broad", pe=42.0, pb=10.0, ev_ebitda=28.0),
+    PeerMultiple(name="HAL", peer_group="broad", pe=38.0, pb=9.0, ev_ebitda=26.0),
+]
+
+SYNTHETIC_FIXTURE_COMPLEMENT = {
+    "FY2023": dict(ebitda=380.0, ebit=320.0, pat=210.0, ocf=190.0, debt=250.0, cash=100.0, eq=1100.0),
+    "FY2024": dict(ebitda=523.24, ebit=450.0, pat=310.0, ocf=290.0, debt=200.0, cash=350.0, eq=1400.0),
+    "FY2025": dict(ebitda=741.51, ebit=650.0, pat=445.0, ocf=410.0, debt=180.0, cash=420.0, eq=1845.0),
+}
+
+
+def synthetic_fixture_policy_request(
+    cap_mc_cr: float | None = None,
+    cap_price: float | None = None,
+    pat_last_3_fys: list[float] | None = None,
+) -> PolicyEvalRequest:
+    return PolicyEvalRequest(
+        credit_rating="CRISIL A+",
+        rating_outlook="Stable",
+        post_issue_market_cap_cr=cap_mc_cr if cap_mc_cr is not None else 2850.0,
+        pat_last_3_fys=pat_last_3_fys if pat_last_3_fys is not None else [210.0, 310.0, 445.0],
+        post_issue_free_float_pct=25.0,
+        bank_post_issue_holding_pct=0.45,
+        industry_group_allotment_cr=35.0,
+        stop_loss_trigger_pct=5.0,
+        stop_loss_armed=True,
+        acquisition_price=cap_price if cap_price is not None else 480.0,
+        exposure_limits=ExposureLimitsInput(
+            proposed_allotment_cr=35.0,
+            existing_issuer_exposure_cr=0.0,
+            issuer_limit_cr=50.0,
+            existing_group_exposure_cr=10.0,
+            group_limit_cr=50.0,
+            existing_annual_cme_cr=200.0,
+            annual_cme_limit_cr=500.0,
+        ),
+    )
 
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 BANNER = "SYNTHETIC FIXTURE - illustrative values only, not from the actual RHP."
@@ -75,23 +120,33 @@ def _scanned_pdf(text: str, out: Path) -> None:
 
 
 def generate(out_dir: Path) -> list[dict]:
-    """Writes fixture files and returns ingestion specs (path + metadata)."""
+    """Returns fixture ingestion specs without overwriting existing files in sample_data/tonbo/."""
     out_dir.mkdir(parents=True, exist_ok=True)
     now = utcnow()
-    _text_pdf(RHP_PAGES, out_dir / "Tonbo_RHP_fixture.pdf")
-    _text_pdf(EXCHANGE_PAGES, out_dir / "NSE_Issue_Info_fixture.pdf")
-    _text_pdf(ANCHOR_PAGES, out_dir / "Anchor_Intimation_fixture.pdf")
-    _scanned_pdf(POLICY_TEXT, out_dir / "AU_Investment_Policy_scanned_fixture.pdf")
+    rhp = out_dir / "Tonbo_RHP_fixture.pdf"
+    nse = out_dir / "NSE_Issue_Info_fixture.pdf"
+    anc = out_dir / "Anchor_Intimation_fixture.pdf"
+    pol = out_dir / "AU_Investment_Policy_scanned_fixture.pdf"
     fresh = out_dir / "Public_Snapshot_fresh_fixture.json"
     stale = out_dir / "Public_Snapshot_stale_fixture.json"
-    fresh.write_text(json.dumps({"source": "NSE", "note": BANNER, "gmp_inr": 42, "retrieved_at": now.isoformat()}))
-    stale.write_text(json.dumps({"source": "Chittorgarh", "note": BANNER, "gmp_inr": 55,
-                                 "retrieved_at": (now - timedelta(hours=72)).isoformat()}))
+    if not rhp.exists():
+        _text_pdf(RHP_PAGES, rhp)
+    if not nse.exists():
+        _text_pdf(EXCHANGE_PAGES, nse)
+    if not anc.exists():
+        _text_pdf(ANCHOR_PAGES, anc)
+    if not pol.exists():
+        _scanned_pdf(POLICY_TEXT, pol)
+    if not fresh.exists():
+        fresh.write_text(json.dumps({"source": "NSE", "note": BANNER, "gmp_inr": 42, "retrieved_at": now.isoformat()}))
+    if not stale.exists():
+        stale.write_text(json.dumps({"source": "Chittorgarh", "note": BANNER, "gmp_inr": 55,
+                                     "retrieved_at": (now - timedelta(hours=72)).isoformat()}))
     return [
-        dict(path=out_dir / "Tonbo_RHP_fixture.pdf", tier=SourceTier.RHP, source_owner="Issuer/BRLM", version_date="2026-09-20"),
-        dict(path=out_dir / "NSE_Issue_Info_fixture.pdf", tier=SourceTier.EXCHANGE_ISSUER_LM, source_owner="NSE", version_date="2026-09-22"),
-        dict(path=out_dir / "Anchor_Intimation_fixture.pdf", tier=SourceTier.ANCHOR, source_owner="BRLM", version_date="2026-09-23"),
-        dict(path=out_dir / "AU_Investment_Policy_scanned_fixture.pdf", tier=SourceTier.INVESTMENT_POLICY, source_owner="AU Bank Risk", confidentiality_level="RESTRICTED"),
-        dict(path=fresh, tier=SourceTier.PUBLIC_SNAPSHOT, source_owner="NSE", retrieval_ts=now),
-        dict(path=stale, tier=SourceTier.PUBLIC_SNAPSHOT, source_owner="Chittorgarh", retrieval_ts=now - timedelta(hours=72)),
+        dict(path=rhp, tier=SourceTier.RHP, source_owner="Issuer/BRLM", version_date="2026-09-20", meta={"is_synthetic": True}),
+        dict(path=nse, tier=SourceTier.EXCHANGE_ISSUER_LM, source_owner="NSE", version_date="2026-09-22", meta={"is_synthetic": True}),
+        dict(path=anc, tier=SourceTier.ANCHOR, source_owner="BRLM", version_date="2026-09-23", meta={"is_synthetic": True}),
+        dict(path=pol, tier=SourceTier.INVESTMENT_POLICY, source_owner="AU Bank Risk", confidentiality_level="RESTRICTED", meta={"is_synthetic": True}),
+        dict(path=fresh, tier=SourceTier.PUBLIC_SNAPSHOT, source_owner="NSE", retrieval_ts=now, meta={"is_synthetic": True}),
+        dict(path=stale, tier=SourceTier.PUBLIC_SNAPSHOT, source_owner="Chittorgarh", retrieval_ts=now - timedelta(hours=72), meta={"is_synthetic": True}),
     ]

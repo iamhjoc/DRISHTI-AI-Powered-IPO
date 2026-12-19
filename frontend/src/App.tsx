@@ -45,6 +45,7 @@ export default function App() {
 
   const [selectedClaimId, setSelectedClaimId] = useState<string | null>(null);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [selectedDocPage, setSelectedDocPage] = useState<number | null>(null);
 
   const [loading, setLoading] = useState<boolean>(false);
   const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
@@ -131,8 +132,11 @@ export default function App() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const created = await api.createCase('Tonbo Imaging IPO', 'Tonbo Imaging India Limited');
-      await api.loadTonboFixture(created.id);
+      const created = await api.createCase(
+        'Tonbo Imaging India Limited — Mainboard IPO',
+        'Tonbo Imaging India Limited',
+      );
+      await api.loadTonboCase(created.id);
       await api.scanConflicts(created.id);
       await refreshCases(created.id);
       setActiveTab('ingestion');
@@ -145,6 +149,8 @@ export default function App() {
 
   async function handleRunPipeline(opts?: {
     llm_provider?: 'deterministic' | 'openai' | 'gemini' | 'groq' | 'anthropic';
+    issue_mode?: 'MAINBOARD' | 'SME';
+    is_tech_led?: boolean;
     seed_repairable_error?: boolean;
     seed_unrepairable_error?: boolean;
   }) {
@@ -154,6 +160,8 @@ export default function App() {
     try {
       const res = await api.runPipeline(activeCaseId, {
         llm_provider: opts?.llm_provider ?? 'deterministic',
+        issue_mode: opts?.issue_mode ?? 'MAINBOARD',
+        is_tech_led: opts?.is_tech_led ?? false,
         seed_repairable_error: opts?.seed_repairable_error ?? false,
         seed_unrepairable_error: opts?.seed_unrepairable_error ?? false,
       });
@@ -223,8 +231,8 @@ export default function App() {
               Welcome to DRISHTI — AU Bank DCM Workbench
             </h1>
             <p className="mt-2 text-xs text-slate-600">
-              No IPO case files exist yet in the local database. Start the 5-minute Tonbo Imaging
-              walkthrough or create a custom case from the top bar.
+              No IPO case files exist yet in the local database. Initialize the clean Tonbo Imaging
+              Mainboard IPO case from authorized Six-Tier sources or create a custom case above.
             </p>
             <button
               type="button"
@@ -234,8 +242,8 @@ export default function App() {
             >
               <Rocket className="h-4 w-4 text-[#f3cb78]" />
               {loading
-                ? 'Bootstrapping Tonbo Case...'
-                : 'Initialize Tonbo Imaging Case & Load Synthetic Fixtures'}
+                ? 'Ingesting Authorized Six-Tier Sources...'
+                : 'Initialize Clean Tonbo Mainboard Case (Six-Tier Sources)'}
             </button>
           </div>
         ) : (
@@ -248,22 +256,25 @@ export default function App() {
                   facts={facts}
                   exceptions={exceptions}
                   rbacMasked={rbacMasked}
-                  onLoadTonboFixture={async () => {
-                    await api.loadTonboFixture(activeCaseId);
+                  onLoadTonboCase={async () => {
+                    const res = await api.loadTonboCase(activeCaseId);
                     await api.scanConflicts(activeCaseId);
                     await loadCaseData(activeCaseId);
+                    return res;
                   }}
                   onScanConflicts={async () => {
                     await api.scanConflicts(activeCaseId);
                     await loadCaseData(activeCaseId);
                   }}
                   onUploadDocument={async (payload) => {
-                    await api.uploadDocument(activeCaseId, payload);
+                    const res = await api.uploadDocument(activeCaseId, payload);
                     await api.scanConflicts(activeCaseId);
                     await loadCaseData(activeCaseId);
+                    return res;
                   }}
                   onInspectDocument={(doc) => {
                     setSelectedDocId(doc.doc_id);
+                    setSelectedDocPage(null);
                     setActiveTab('evidence');
                   }}
                 />
@@ -292,14 +303,19 @@ export default function App() {
             {activeTab === 'evidence' && (
               <div role="tabpanel" aria-labelledby="tab-evidence">
                 <EvidenceInspectorTab
+                  workbench={workbench}
                   claims={claims}
                   facts={facts}
                   documents={documents}
                   rbacMasked={rbacMasked}
                   selectedClaimId={selectedClaimId}
                   selectedDocId={selectedDocId}
+                  initialPage={selectedDocPage}
                   onSelectClaimId={setSelectedClaimId}
-                  onSelectDocId={setSelectedDocId}
+                  onSelectDocId={(id) => {
+                    setSelectedDocPage(null);
+                    setSelectedDocId(id);
+                  }}
                 />
               </div>
             )}
@@ -334,6 +350,11 @@ export default function App() {
                   exceptions={exceptions}
                   overrides={overrides}
                   documents={documents}
+                  onInspectDocPage={(docId, page) => {
+                    setSelectedDocId(docId);
+                    setSelectedDocPage(page);
+                    setActiveTab('evidence');
+                  }}
                   onResolveException={async ({
                     exceptionId,
                     reviewer,

@@ -4,7 +4,7 @@ All functions operate on unrounded floats and return CalcResult with full formul
 (formula, inputs, unit, period, unrounded_value, flags). Rounding happens only at display/export.
 """
 from __future__ import annotations
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 from ..schemas.claims import CalcLineage
 
@@ -14,11 +14,26 @@ FLAG_DIV_BY_ZERO = "DIV_BY_ZERO"
 FLAG_NEGATIVE_DENOMINATOR = "NEGATIVE_DENOMINATOR"
 FLAG_NON_COMPARABLE_PERIOD = "NON_COMPARABLE_PERIOD"
 FLAG_STUB_PERIOD = "STUB_PERIOD"
+FLAG_NON_ANNUALISED = "NON_ANNUALISED"
 FLAG_MISSING_INPUT = "MISSING_INPUT"
 FLAG_PROFIT_CASH_DIVERGENCE = "PROFIT_CASH_DIVERGENCE"
 FLAG_NEGATIVE_NET_DEBT = "NEGATIVE_NET_DEBT"
 FLAG_NEGATIVE_PAT = "NEGATIVE_PAT"
 FLAG_PROXY_REVENUE_FOR_COGS = "PROXY_REVENUE_FOR_COGS"
+FLAG_BASIS_DISCREPANCY = "BASIS_DISCREPANCY"
+
+UNIT_DISPLAY_MAP = {
+    "INR_mn": "INR Million",
+    "INR_cr": "INR Cr",
+    "INR_per_share": "INR",
+    "INR": "INR",
+    "pct": "%",
+    "bps": "bps",
+    "days": "days",
+    "x": "x",
+    "ratio": "ratio",
+    "notches": "notches",
+}
 
 
 class CalcResult(BaseModel):
@@ -26,9 +41,16 @@ class CalcResult(BaseModel):
     formula: str
     inputs: dict[str, float] = Field(default_factory=dict)
     unit: str
+    currency: str = "INR"
+    display_unit: Optional[str] = None
+    basis: Optional[str] = None
     period: str
     unrounded_value: Optional[float] = None
     flags: list[str] = Field(default_factory=list)
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.display_unit is None:
+            self.display_unit = UNIT_DISPLAY_MAP.get(self.unit, self.unit)
 
     def rounded(self, digits: int = 2) -> Optional[float]:
         """Display/export helper; never mutates unrounded_value."""
@@ -50,7 +72,13 @@ class CalcResult(BaseModel):
 class PeriodFinancials(BaseModel):
     period: str = Field(min_length=1)
     months: int = Field(default=12, ge=1, le=24)
+    days_in_period: Optional[float] = None
+    currency: str = "INR"
+    unit: str = "INR Million"
+    is_annualised: Optional[bool] = None
     revenue: Optional[float] = None
+    other_income: Optional[float] = None
+    total_income: Optional[float] = None
     ebitda: Optional[float] = None
     ebit: Optional[float] = None
     pat: Optional[float] = None
@@ -58,11 +86,14 @@ class PeriodFinancials(BaseModel):
     total_debt: Optional[float] = None
     cash_and_equivalents: Optional[float] = None
     shareholders_equity: Optional[float] = None
+    average_shareholders_equity: Optional[float] = None
     capital_employed: Optional[float] = None
     trade_receivables: Optional[float] = None
     inventory: Optional[float] = None
     trade_payables: Optional[float] = None
     cogs: Optional[float] = None
+    basic_eps: Optional[float] = None
+    diluted_eps: Optional[float] = None
 
 
 class PeriodMetrics(BaseModel):
@@ -70,7 +101,9 @@ class PeriodMetrics(BaseModel):
     months: int
     ebitda_margin: CalcResult
     pat_margin: CalcResult
+    pat_margin_total_income: Optional[CalcResult] = None
     roe: CalcResult
+    roe_average_nw: Optional[CalcResult] = None
     roce: CalcResult
     net_debt: CalcResult
     debt_to_equity: CalcResult
@@ -93,6 +126,7 @@ class FinancialAnalysisReport(BaseModel):
     revenue_cagr: Optional[CalcResult] = None
     all_flags: list[str] = Field(default_factory=list)
     lineage: list[CalcResult] = Field(default_factory=list)
+    discrepancies: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _safe_ratio(
@@ -107,6 +141,7 @@ def _safe_ratio(
     scale: float = 1.0,
     extra_flags: Optional[list[str]] = None,
     allow_negative_denominator: bool = False,
+    basis: Optional[str] = None,
 ) -> CalcResult:
     flags = list(extra_flags or [])
     inputs: dict[str, float] = {}
@@ -116,27 +151,34 @@ def _safe_ratio(
         inputs[den_name] = float(denominator)
     if numerator is None or denominator is None:
         flags.append(FLAG_MISSING_INPUT)
-        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, period=period,
+        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, basis=basis, period=period,
                           unrounded_value=None, flags=sorted(set(flags)))
     den = float(denominator)
     num = float(numerator)
     if den == 0.0:
         flags.append(FLAG_DIV_BY_ZERO)
-        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, period=period,
+        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, basis=basis, period=period,
                           unrounded_value=None, flags=sorted(set(flags)))
     if den < 0.0 and not allow_negative_denominator:
         flags.append(FLAG_NEGATIVE_DENOMINATOR)
-        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, period=period,
+        return CalcResult(metric=metric, formula=formula, inputs=inputs, unit=unit, basis=basis, period=period,
                           unrounded_value=None, flags=sorted(set(flags)))
     return CalcResult(
         metric=metric,
         formula=formula,
         inputs=inputs,
         unit=unit,
+        basis=basis,
         period=period,
         unrounded_value=(num / den) * scale,
         flags=sorted(set(flags)),
     )
+
+
+def _stub_flags(p: PeriodFinancials) -> list[str]:
+    if p.months != 12 or p.is_annualised is False:
+        return [FLAG_STUB_PERIOD, FLAG_NON_ANNUALISED]
+    return []
 
 
 def revenue_growth(curr: PeriodFinancials, prev: PeriodFinancials) -> CalcResult:
@@ -206,20 +248,36 @@ def revenue_cagr(start: PeriodFinancials, end: PeriodFinancials, years: float) -
 
 
 def ebitda_margin(p: PeriodFinancials) -> CalcResult:
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra = _stub_flags(p)
     return _safe_ratio(
         "ebitda_margin", "ebitda / revenue * 100",
         p.ebitda, p.revenue, "ebitda", "revenue", "pct", p.period, scale=100.0, extra_flags=extra,
+        basis="Revenue from Operations",
     )
 
 
 def pat_margin(p: PeriodFinancials) -> CalcResult:
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra = _stub_flags(p)
     if p.pat is not None and p.pat < 0.0:
         extra.append(FLAG_NEGATIVE_PAT)
     return _safe_ratio(
         "pat_margin", "pat / revenue * 100",
         p.pat, p.revenue, "pat", "revenue", "pct", p.period, scale=100.0, extra_flags=extra,
+        basis="Revenue from Operations",
+    )
+
+
+def pat_margin_total_income(p: PeriodFinancials) -> CalcResult:
+    extra = _stub_flags(p)
+    if p.pat is not None and p.pat < 0.0:
+        extra.append(FLAG_NEGATIVE_PAT)
+    tot_inc = p.total_income
+    if tot_inc is None and p.revenue is not None and p.other_income is not None:
+        tot_inc = float(p.revenue) + float(p.other_income)
+    return _safe_ratio(
+        "pat_margin_total_income", "pat / total_income * 100",
+        p.pat, tot_inc, "pat", "total_income", "pct", p.period, scale=100.0, extra_flags=extra,
+        basis="Total Income",
     )
 
 
@@ -281,17 +339,45 @@ def margin_bridge(curr: PeriodFinancials, prev: PeriodFinancials) -> dict[str, C
 
 
 def roe(p: PeriodFinancials) -> CalcResult:
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra = _stub_flags(p)
     if p.pat is not None and p.pat < 0.0:
         extra.append(FLAG_NEGATIVE_PAT)
     return _safe_ratio(
         "roe", "pat / shareholders_equity * 100",
         p.pat, p.shareholders_equity, "pat", "shareholders_equity", "pct", p.period, scale=100.0, extra_flags=extra,
+        basis="Closing Net Worth",
+    )
+
+
+def roe_average_nw(p: PeriodFinancials) -> CalcResult:
+    extra = _stub_flags(p)
+    if p.pat is not None and p.pat < 0.0:
+        extra.append(FLAG_NEGATIVE_PAT)
+    return _safe_ratio(
+        "roe_average_nw", "pat / average_shareholders_equity * 100",
+        p.pat, p.average_shareholders_equity, "pat", "average_shareholders_equity", "pct", p.period,
+        scale=100.0, extra_flags=extra, basis="Average Net Worth",
+    )
+
+
+def pat_in_cr(p: PeriodFinancials) -> CalcResult:
+    extra = _stub_flags(p)
+    if p.pat is not None and p.pat < 0.0:
+        extra.append(FLAG_NEGATIVE_PAT)
+    if p.pat is None:
+        return CalcResult(
+            metric="pat_cr", formula="pat_mn / 10", inputs={}, unit="INR_cr",
+            period=p.period, unrounded_value=None, flags=sorted(set(extra + [FLAG_MISSING_INPUT])),
+        )
+    val = float(p.pat) / 10.0
+    return CalcResult(
+        metric="pat_cr", formula="pat_mn / 10", inputs={"pat_mn": float(p.pat)},
+        unit="INR_cr", period=p.period, unrounded_value=val, flags=sorted(set(extra)),
     )
 
 
 def roce(p: PeriodFinancials) -> CalcResult:
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra = _stub_flags(p)
     ce = p.capital_employed
     formula = "ebit / capital_employed * 100"
     inputs: dict[str, float] = {}
@@ -336,7 +422,7 @@ def debt_to_equity(p: PeriodFinancials) -> CalcResult:
 
 def net_debt_to_ebitda(p: PeriodFinancials) -> CalcResult:
     nd = net_debt(p)
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra = _stub_flags(p)
     if FLAG_NEGATIVE_NET_DEBT in nd.flags:
         extra.append(FLAG_NEGATIVE_NET_DEBT)
     res = _safe_ratio(
@@ -348,8 +434,13 @@ def net_debt_to_ebitda(p: PeriodFinancials) -> CalcResult:
 
 
 def working_capital_days(p: PeriodFinancials, days_in_period: Optional[float] = None) -> dict[str, CalcResult]:
-    days = float(days_in_period) if days_in_period is not None else (365.0 * p.months / 12.0)
-    extra = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    if days_in_period is not None:
+        days = float(days_in_period)
+    elif p.days_in_period is not None:
+        days = float(p.days_in_period)
+    else:
+        days = 365.0 * p.months / 12.0
+    extra = _stub_flags(p)
 
     rec_days = _safe_ratio(
         "receivable_days", "(trade_receivables / revenue) * days_in_period",
@@ -408,7 +499,7 @@ def working_capital_days(p: PeriodFinancials, days_in_period: Optional[float] = 
 
 
 def ocf_conversion(p: PeriodFinancials) -> dict[str, CalcResult]:
-    extra_pat = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra_pat = _stub_flags(p)
     if p.pat is not None and p.pat < 0.0:
         extra_pat.append(FLAG_NEGATIVE_PAT)
     ocf_pat = _safe_ratio(
@@ -425,7 +516,7 @@ def ocf_conversion(p: PeriodFinancials) -> dict[str, CalcResult]:
         if FLAG_PROFIT_CASH_DIVERGENCE not in ocf_pat.flags:
             ocf_pat.flags = sorted(set(ocf_pat.flags + [FLAG_PROFIT_CASH_DIVERGENCE]))
 
-    extra_eb = [FLAG_STUB_PERIOD] if p.months != 12 else []
+    extra_eb = _stub_flags(p)
     ocf_ebitda = _safe_ratio(
         "ocf_to_ebitda", "operating_cash_flow / ebitda * 100",
         p.operating_cash_flow, p.ebitda, "operating_cash_flow", "ebitda", "pct", p.period,
@@ -434,17 +525,75 @@ def ocf_conversion(p: PeriodFinancials) -> dict[str, CalcResult]:
     return {"ocf_to_pat": ocf_pat, "ocf_to_ebitda": ocf_ebitda}
 
 
+def _reconcile_period_discrepancies(
+    p: PeriodFinancials,
+    pm_rev: CalcResult,
+    pm_tot: Optional[CalcResult],
+    r_close: CalcResult,
+    r_avg: Optional[CalcResult],
+) -> list[dict[str, Any]]:
+    """Preserve calculation basis discrepancies without silently overwriting either basis."""
+    out: list[dict[str, Any]] = []
+    if pm_rev.unrounded_value is not None and pm_tot is not None and pm_tot.unrounded_value is not None:
+        if abs(pm_rev.unrounded_value - pm_tot.unrounded_value) > 1e-6:
+            out.append({
+                "kind": "PAT_MARGIN_BASIS",
+                "period": p.period,
+                "revenue_basis_pct": pm_rev.rounded(2),
+                "revenue_basis_unrounded": pm_rev.unrounded_value,
+                "total_income_basis_pct": pm_tot.rounded(2),
+                "total_income_basis_unrounded": pm_tot.unrounded_value,
+                "detail": (
+                    f"{p.period} PAT margin is {pm_rev.rounded(2):.2f}% on Revenue from Operations "
+                    f"vs {pm_tot.rounded(2):.2f}% on Total Income (RHP KPI basis)."
+                ),
+            })
+    if r_close.unrounded_value is not None and r_avg is not None and r_avg.unrounded_value is not None:
+        if abs(r_close.unrounded_value - r_avg.unrounded_value) > 1e-6:
+            out.append({
+                "kind": "NET_WORTH_BASIS",
+                "period": p.period,
+                "closing_nw_roe_pct": r_close.rounded(2),
+                "closing_nw_roe_unrounded": r_close.unrounded_value,
+                "average_nw_roe_pct": r_avg.rounded(2),
+                "average_nw_roe_unrounded": r_avg.unrounded_value,
+                "detail": (
+                    f"{p.period} RoNW/ROE is {r_close.rounded(2):.2f}% on Closing Net Worth "
+                    f"vs {r_avg.rounded(2):.2f}% on Average Net Worth (RHP RoNW basis)."
+                ),
+            })
+    if p.months != 12 and p.pat is not None and p.pat < 0.0:
+        pat_cr = p.pat / 10.0
+        # Explicitly surface rounding sensitivity such as Rs (177.37)M -> Rs (17.74) Cr vs Rs (17.73) Cr
+        if abs(abs(pat_cr) * 100.0 - round(abs(pat_cr) * 100.0)) > 1e-6:
+            out.append({
+                "kind": "STUB_LOSS_ROUNDING",
+                "period": p.period,
+                "pat_mn": p.pat,
+                "pat_cr_unrounded": pat_cr,
+                "pat_cr_rounded": round(pat_cr, 2),
+                "detail": (
+                    f"{p.period} stub PAT is INR {p.pat:.2f} Million = INR {pat_cr:.4f} Cr "
+                    f"(rounds to INR {round(pat_cr, 2):.2f} Cr; preserve any reference truncation differences)."
+                ),
+            })
+    return out
+
+
 def analyze_financials(periods: list[PeriodFinancials]) -> FinancialAnalysisReport:
     """Analyze a chronological series of PeriodFinancials with full lineage and flags."""
     period_metrics: list[PeriodMetrics] = []
     transitions: list[PeriodTransition] = []
     lineage: list[CalcResult] = []
     flags: set[str] = set()
+    discrepancies: list[dict[str, Any]] = []
 
     for p in periods:
         em = ebitda_margin(p)
         pm = pat_margin(p)
+        pm_tot = pat_margin_total_income(p) if (p.total_income is not None or p.other_income is not None) else None
         r_roe = roe(p)
+        r_roe_avg = roe_average_nw(p) if p.average_shareholders_equity is not None else None
         r_roce = roce(p)
         nd = net_debt(p)
         dte = debt_to_equity(p)
@@ -457,7 +606,9 @@ def analyze_financials(periods: list[PeriodFinancials]) -> FinancialAnalysisRepo
             months=p.months,
             ebitda_margin=em,
             pat_margin=pm,
+            pat_margin_total_income=pm_tot,
             roe=r_roe,
+            roe_average_nw=r_roe_avg,
             roce=r_roce,
             net_debt=nd,
             debt_to_equity=dte,
@@ -467,9 +618,15 @@ def analyze_financials(periods: list[PeriodFinancials]) -> FinancialAnalysisRepo
             working_capital=wc,
         )
         period_metrics.append(pm_obj)
-        for item in [em, pm, r_roe, r_roce, nd, dte, nd_eb, ocf["ocf_to_pat"], ocf["ocf_to_ebitda"], *wc.values()]:
+        items = [em, pm, r_roe, r_roce, nd, dte, nd_eb, ocf["ocf_to_pat"], ocf["ocf_to_ebitda"], *wc.values()]
+        if pm_tot is not None:
+            items.append(pm_tot)
+        if r_roe_avg is not None:
+            items.append(r_roe_avg)
+        for item in items:
             lineage.append(item)
             flags.update(item.flags)
+        discrepancies.extend(_reconcile_period_discrepancies(p, pm, pm_tot, r_roe, r_roe_avg))
 
     for prev_p, curr_p in zip(periods, periods[1:]):
         rg = revenue_growth(curr_p, prev_p)
@@ -490,6 +647,8 @@ def analyze_financials(periods: list[PeriodFinancials]) -> FinancialAnalysisRepo
         cagr_res = revenue_cagr(full_years[0], full_years[-1], float(len(full_years) - 1))
         lineage.append(cagr_res)
         flags.update(cagr_res.flags)
+    if discrepancies:
+        flags.add(FLAG_BASIS_DISCREPANCY)
 
     return FinancialAnalysisReport(
         periods=period_metrics,
@@ -497,4 +656,5 @@ def analyze_financials(periods: list[PeriodFinancials]) -> FinancialAnalysisRepo
         revenue_cagr=cagr_res,
         all_flags=sorted(flags),
         lineage=lineage,
+        discrepancies=discrepancies,
     )

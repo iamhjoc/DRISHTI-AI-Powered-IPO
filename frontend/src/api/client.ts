@@ -60,6 +60,7 @@ export const api = {
       confidentiality_level?: string;
       version_date?: string;
       retrieval_ts?: string;
+      document_type?: string;
     },
   ) => {
     const fd = new FormData();
@@ -71,11 +72,17 @@ export const api = {
     }
     if (payload.version_date) fd.append('version_date', payload.version_date);
     if (payload.retrieval_ts) fd.append('retrieval_ts', payload.retrieval_ts);
+    if (payload.document_type) fd.append('document_type', payload.document_type);
     return request<Record<string, unknown>>(`/api/cases/${caseId}/documents`, {
       method: 'POST',
       body: fd,
     });
   },
+
+  loadTonboCase: (caseId: string) =>
+    request<Array<Record<string, unknown>>>(`/api/cases/${caseId}/load-tonbo-case`, {
+      method: 'POST',
+    }),
 
   loadTonboFixture: (caseId: string) =>
     request<Array<Record<string, unknown>>>(`/api/cases/${caseId}/load-tonbo-fixture`, {
@@ -101,6 +108,8 @@ export const api = {
     caseId: string,
     config?: {
       llm_provider?: 'deterministic' | 'openai' | 'gemini' | 'groq' | 'anthropic';
+      issue_mode?: 'MAINBOARD' | 'SME';
+      is_tech_led?: boolean;
       seed_repairable_error?: boolean;
       seed_unrepairable_error?: boolean;
       forensic_data?: Record<string, unknown>;

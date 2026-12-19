@@ -72,6 +72,7 @@ class ClaimOut(BaseModel):
     period: Optional[str] = None
     calc_lineage: Optional[CalcLineage] = None
     scope: Optional[str] = None
+    provenance_label: Optional[str] = None
     metric_key: Optional[str] = None
     created_at: Optional[str] = None
 
@@ -93,3 +94,43 @@ class AuditVerdict(BaseModel):
 class CaseCreate(BaseModel):
     name: str = Field(min_length=1)
     issuer: str = Field(min_length=1)
+
+
+class DocumentMetadataOut(BaseModel):
+    doc_id: str
+    filename: str
+    document_type: str
+    version_date: Optional[str] = None
+    source_owner: Optional[str] = None
+    confidentiality_level: str
+    sha256: str
+    ingestion_ts: Optional[str] = None
+    retrieval_ts: Optional[str] = None
+    tier: int
+    tier_label: str
+    pages: Optional[int] = None
+    ocr_pages: list[int] = Field(default_factory=list)
+    is_stale: bool = False
+    is_synthetic: bool = False
+    is_reference_only: bool = False
+    non_reliance_caveat: Optional[str] = None
+
+
+class FactProvenanceOut(BaseModel):
+    id: str
+    doc_id: Optional[str] = None
+    field_name: str
+    field: str
+    value: Any
+    unit: Optional[str] = None
+    period: Optional[str] = None
+    source_file: str
+    page_or_section: str
+    page_number: Optional[int] = None
+    section_id: Optional[str] = None
+    raw_excerpt: str
+    bbox: Optional[list[float]] = None
+    confidence: float
+    validation_status: str
+    criticality: str
+    tier: Optional[int] = None

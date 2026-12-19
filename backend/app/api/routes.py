@@ -72,6 +72,7 @@ def _out(c: ClaimRecord) -> ClaimOut:
         period=c.period,
         calc_lineage=_safe_json(c.calc_lineage_json, None),
         scope=notes.get("scope"),
+        provenance_label=notes.get("provenance_label"),
         metric_key=notes.get("metric_key"),
         created_at=c.created_at.isoformat() if c.created_at else None,
     )

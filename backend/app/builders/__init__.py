@@ -4,6 +4,7 @@ from .audit_export import (
     export_audit_trail_csv,
     export_audit_trail_json,
     export_exception_report_json,
+    export_exception_report_pdf,
     export_exception_report_xlsx,
 )
 from .bundle import CaseDeliverableBundle, CaseNotFoundError, load_deliverable_bundle
@@ -22,6 +23,7 @@ __all__ = [
     "export_audit_trail_json",
     "export_excel_bytes",
     "export_exception_report_json",
+    "export_exception_report_pdf",
     "export_exception_report_xlsx",
     "load_deliverable_bundle",
 ]

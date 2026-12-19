@@ -18,7 +18,7 @@ interface CaseIngestionTabProps {
   facts: FactItem[];
   exceptions: ExceptionItem[];
   rbacMasked: boolean;
-  onLoadTonboFixture: () => Promise<void>;
+  onLoadTonboCase: () => Promise<Array<Record<string, unknown>>>;
   onScanConflicts: () => Promise<void>;
   onUploadDocument: (payload: {
     file: File;
@@ -27,7 +27,8 @@ interface CaseIngestionTabProps {
     confidentiality_level?: string;
     version_date?: string;
     retrieval_ts?: string;
-  }) => Promise<void>;
+    document_type?: string;
+  }) => Promise<Record<string, unknown>>;
   onInspectDocument: (doc: DocumentItem) => void;
 }
 
@@ -45,19 +46,21 @@ export function CaseIngestionTab({
   facts,
   exceptions,
   rbacMasked,
-  onLoadTonboFixture,
+  onLoadTonboCase,
   onScanConflicts,
   onUploadDocument,
   onInspectDocument,
 }: CaseIngestionTabProps) {
   const [file, setFile] = useState<File | null>(null);
   const [tier, setTier] = useState<number>(1);
+  const [docType, setDocType] = useState('');
   const [owner, setOwner] = useState('');
   const [confLevel, setConfLevel] = useState('INTERNAL');
-  const [versionDate, setVersionDate] = useState('2026-09-25');
+  const [versionDate, setVersionDate] = useState('');
   const [retrievalTs, setRetrievalTs] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<'info' | 'warn'>('info');
 
   const conflictCount = exceptions.filter(
     (e) => e.category === 'SOURCE_CONFLICT' && e.status === 'OPEN',
@@ -69,34 +72,54 @@ export function CaseIngestionTab({
     if (!file) return;
     setBusyAction('upload');
     setStatusMsg(null);
+    setStatusTone('info');
     try {
-      await onUploadDocument({
+      const res = await onUploadDocument({
         file,
         source_tier: tier,
         source_owner: owner.trim() || undefined,
         confidentiality_level: confLevel,
         version_date: versionDate.trim() || undefined,
         retrieval_ts: retrievalTs.trim() || undefined,
+        document_type: docType.trim() || undefined,
       });
-      setStatusMsg(`Ingested '${file.name}' into Tier ${tier}.`);
+      if (res.duplicate === true) {
+        setStatusTone('warn');
+        setStatusMsg(
+          String(
+            res.warning ||
+              `Duplicate upload warning: '${file.name}' matches an existing artifact via SHA-256. Zero rows added.`,
+          ),
+        );
+      } else {
+        setStatusTone('info');
+        setStatusMsg(`Ingested '${file.name}' into Tier ${tier} (${String(res.document_type ?? '')}).`);
+      }
       setFile(null);
     } catch (err) {
+      setStatusTone('warn');
       setStatusMsg(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyAction(null);
     }
   }
 
-  async function handleFixture() {
-    setBusyAction('fixture');
+  async function handleLoadCleanCase() {
+    setBusyAction('clean_tonbo');
     setStatusMsg(null);
+    setStatusTone('info');
     try {
-      await onLoadTonboFixture();
+      const res = await onLoadTonboCase();
+      const dups = res.filter((r) => r.duplicate === true).length;
+      const added = res.length - dups;
       setStatusMsg(
-        'Loaded 6 Tonbo Imaging synthetic fixture documents (RHP, NSE, Anchor, Scanned Policy, Fresh & Stale Snapshots).',
+        dups > 0 && added === 0
+          ? `All ${res.length} authorized Tonbo Six-Tier artifacts were already ingested (SHA-256 deduplicated).`
+          : `Loaded ${added} authorized Tonbo Imaging Six-Tier source artifacts (${dups} deduplicated).`,
       );
     } catch (err) {
-      setStatusMsg(`Fixture load failed: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusTone('warn');
+      setStatusMsg(`Load failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyAction(null);
     }
@@ -105,10 +128,12 @@ export function CaseIngestionTab({
   async function handleScan() {
     setBusyAction('scan');
     setStatusMsg(null);
+    setStatusTone('info');
     try {
       await onScanConflicts();
       setStatusMsg('6-Tier source conflict scan completed.');
     } catch (err) {
+      setStatusTone('warn');
       setStatusMsg(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyAction(null);
@@ -133,12 +158,14 @@ export function CaseIngestionTab({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleFixture()}
+                onClick={() => void handleLoadCleanCase()}
                 disabled={busyAction !== null}
                 className="inline-flex items-center gap-1.5 rounded bg-[#0f2744] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
                 <DatabaseZap className="h-3.5 w-3.5 text-[#f3cb78]" />
-                {busyAction === 'fixture' ? 'Loading Fixtures...' : 'Load Tonbo Synthetic Dataset'}
+                {busyAction === 'clean_tonbo'
+                  ? 'Loading Authorized Sources...'
+                  : 'Load Clean Tonbo Six-Tier Sources'}
               </button>
               <button
                 type="button"
@@ -153,7 +180,13 @@ export function CaseIngestionTab({
           </div>
 
           {statusMsg && (
-            <div className="mt-3 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+            <div
+              className={`mt-3 rounded border px-3 py-2 text-xs ${
+                statusTone === 'warn'
+                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                  : 'border-sky-200 bg-sky-50 text-sky-900'
+              }`}
+            >
               {statusMsg}
             </div>
           )}
@@ -165,11 +198,11 @@ export function CaseIngestionTab({
           >
             <div className="sm:col-span-2">
               <label className="block text-[11px] font-semibold uppercase text-slate-600">
-                Document (PDF / JSON / HTML)
+                Document (PDF / DOCX / XLSX / PPTX / JSON / HTML)
               </label>
               <input
                 type="file"
-                accept=".pdf,.json,.html,.txt"
+                accept=".pdf,.docx,.xlsx,.pptx,.json,.html,.htm,.txt"
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
                 className="mt-1 block w-full text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-[#0f2744] file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-white hover:file:bg-slate-800"
               />
@@ -220,7 +253,20 @@ export function CaseIngestionTab({
               </select>
             </div>
 
-            <div className="sm:col-span-2">
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-slate-600">
+                Document Type (opt.)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. RHP, POLICY"
+                value={docType}
+                onChange={(e) => setDocType(e.target.value)}
+                className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+              />
+            </div>
+
+            <div className="sm:col-span-1">
               <label className="block text-[11px] font-semibold uppercase text-slate-600">
                 Version Date
               </label>
@@ -333,7 +379,8 @@ export function CaseIngestionTab({
         {documents.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
             No documents ingested for this case yet. Click{' '}
-            <strong>Load Tonbo Synthetic Dataset</strong> above or upload a real PDF/JSON artifact.
+            <strong>Load Clean Tonbo Six-Tier Sources</strong> above or upload a real PDF / DOCX /
+            XLSX / PPTX / JSON / HTML artifact.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -341,11 +388,11 @@ export function CaseIngestionTab({
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th className="px-4 py-2.5">Tier</th>
-                  <th className="px-4 py-2.5">Filename</th>
+                  <th className="px-4 py-2.5">Document ID / Filename / Type</th>
                   <th className="px-4 py-2.5">Owner / Confidentiality</th>
                   <th className="px-4 py-2.5">Pages / OCR</th>
-                  <th className="px-4 py-2.5">Freshness / Staleness</th>
-                  <th className="px-4 py-2.5">SHA-256 Checksum</th>
+                  <th className="px-4 py-2.5">Freshness / Caveat</th>
+                  <th className="px-4 py-2.5">SHA-256 / Ingested</th>
                   <th className="px-4 py-2.5 text-right">Inspect</th>
                 </tr>
               </thead>
@@ -355,6 +402,7 @@ export function CaseIngestionTab({
                     rbacMasked && doc.confidentiality_level === 'RESTRICTED';
                   const hasOcr = (doc.ocr_pages?.length ?? 0) > 0;
                   const isPdf = doc.filename.toLowerCase().endsWith('.pdf');
+                  const extLabel = doc.filename.split('.').pop()?.toUpperCase() || 'FILE';
                   return (
                     <tr key={doc.doc_id} className="hover:bg-slate-50">
                       <td className="px-4 py-2.5 whitespace-nowrap">
@@ -363,16 +411,21 @@ export function CaseIngestionTab({
                         </span>
                       </td>
                       <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-2 font-medium text-slate-900">
+                        <div className="flex flex-wrap items-center gap-2 font-medium text-slate-900">
                           <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                           <span>{doc.filename}</span>
+                          {doc.document_type && (
+                            <StatusBadge label={doc.document_type} tone="DRAFT" />
+                          )}
+                          {(doc.is_reference_only || doc.tier === 6) && (
+                            <StatusBadge label="FORMAT REF ONLY" tone="MANUAL_REVIEW" />
+                          )}
                           {doc.is_synthetic && <StatusBadge label="SYNTHETIC" tone="MANUAL_REVIEW" />}
                         </div>
-                        {doc.version_date && (
-                          <div className="text-[11px] text-slate-500">
-                            Version date: {doc.version_date}
-                          </div>
-                        )}
+                        <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
+                          <span className="font-mono">ID: {doc.doc_id.slice(0, 10)}</span>
+                          {doc.version_date && <span>· Version/Date: {doc.version_date}</span>}
+                        </div>
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="flex items-center gap-1.5">
@@ -407,6 +460,8 @@ export function CaseIngestionTab({
                               <CheckCircle2 className="h-3 w-3" />
                             </StatusBadge>
                           )
+                        ) : doc.tier === 6 ? (
+                          <span className="text-[11px] text-amber-800">Layout/Formula Ref Only</span>
                         ) : (
                           <span className="text-[11px] text-slate-500">Primary / Filing</span>
                         )}
@@ -415,9 +470,19 @@ export function CaseIngestionTab({
                             {doc.retrieval_ts.slice(0, 19)}
                           </div>
                         )}
+                        {doc.non_reliance_caveat && (
+                          <div className="mt-0.5 max-w-[200px] truncate text-[10px] text-amber-700" title={doc.non_reliance_caveat}>
+                            Non-reliance caveat applied
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
-                        {doc.sha256.slice(0, 14)}…
+                        <div>{doc.sha256.slice(0, 14)}…</div>
+                        {doc.ingestion_ts && (
+                          <div className="text-[10px] text-slate-400">
+                            {doc.ingestion_ts.slice(0, 19)}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
                         {isPdf ? (
@@ -430,7 +495,7 @@ export function CaseIngestionTab({
                             View PDF
                           </button>
                         ) : (
-                          <span className="text-[11px] text-slate-400">JSON</span>
+                          <span className="text-[11px] text-slate-400">{extLabel}</span>
                         )}
                       </td>
                     </tr>

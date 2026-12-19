@@ -34,6 +34,7 @@ class DocumentArtifact(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id)
     case_id: Mapped[str] = mapped_column(ForeignKey("case_files.id"))
     filename: Mapped[str] = mapped_column(String(300))
+    document_type: Mapped[Optional[str]] = mapped_column(String(60))
     sha256: Mapped[str] = mapped_column(String(64))
     source_tier: Mapped[int] = mapped_column(Integer)
     source_owner: Mapped[Optional[str]] = mapped_column(String(200))

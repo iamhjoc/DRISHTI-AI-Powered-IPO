@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from ..core.enums import ClaimTag, SourceTier
 from ..db.models import DocumentArtifact, ExceptionItem
+from ..ingestion.registry import is_synthetic_case
 from ..schemas.claims import Citation
 from ..services.audit_log import record_event
 from .contracts import (
@@ -49,7 +50,12 @@ def _norm_headline(h: str) -> str:
 
 def run_agent_06_news(db: Session, case_id: str, cfg: PipelineRunConfig, llm: LLMAdapter) -> dict[str, Any]:
     """Agent 06: Deduplicates news/notices, grades credibility, flags unnamed/paid items (contextual only)."""
-    items = cfg.news_items or DEFAULT_NEWS
+    if cfg.news_items is not None:
+        items = cfg.news_items
+    elif is_synthetic_case(db, case_id):
+        items = DEFAULT_NEWS
+    else:
+        items = []
     seen: set[str] = set()
     deduped: list[dict[str, Any]] = []
     flagged: list[str] = []
@@ -151,13 +157,14 @@ def run_agent_08_sentiment(db: Session, case_id: str, cfg: PipelineRunConfig) ->
                         ))
                 except Exception:
                     pass
-        signals.append(SentimentSignalInput(
-            channel="CONSUMER_PRODUCT",
-            text="Defence electro-optics product reliability sentiment vs 90-day baseline",
-            score=0.35,
-            volume=18,
-            retrieved_hours_ago=6.0,
-        ))
+        if is_synthetic_case(db, case_id):
+            signals.append(SentimentSignalInput(
+                channel="CONSUMER_PRODUCT",
+                text="Defence electro-optics product reliability sentiment vs 90-day baseline",
+                score=0.35,
+                volume=18,
+                retrieved_hours_ago=6.0,
+            ))
 
     # Deduplicate burst identical texts
     seen_texts: set[str] = set()

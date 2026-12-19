@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..api.engines import _enrich_policy_request_from_db
+from ..core import config
 from ..core.enums import ClaimStatus, ExceptionCategory, PolicyResult, SourceTier
 from ..db.models import (
     AuditEvent,
@@ -30,24 +31,15 @@ from ..db.models import (
 )
 from ..engines.calc_financials import FinancialAnalysisReport, PeriodFinancials, analyze_financials
 from ..engines.calc_valuation import PeerMultiple, ValuationInputs, ValuationReport, analyze_valuation
-from ..engines.policy_engine import ExposureLimitsInput, PolicyEvalReport, PolicyEvalRequest, evaluate_policy
+from ..engines.policy_engine import PolicyEvalReport, PolicyEvalRequest, evaluate_policy
+from ..ingestion.fixtures_tonbo import SYNTHETIC_FIXTURE_PEERS, synthetic_fixture_policy_request
+from ..ingestion.registry import DEFAULT_NON_RELIANCE_CAVEAT, TIER_LABELS, infer_document_type, is_stale as check_stale
+from ..ingestion.tonbo_extractors import PERIOD_FY26, PERIOD_Q1_FY27_STUB, build_tonbo_analysis_inputs_from_db
 
-TIER_LABELS = {
-    SourceTier.RHP.value: "Tier 1: RHP",
-    SourceTier.EXCHANGE_ISSUER_LM.value: "Tier 2: Exchange / Issuer / LM",
-    SourceTier.ANCHOR.value: "Tier 3: Anchor Filing",
-    SourceTier.INVESTMENT_POLICY.value: "Tier 4: Investment Policy",
-    SourceTier.PUBLIC_SNAPSHOT.value: "Tier 5: Approved Public Snapshot",
-    SourceTier.PRIOR_NOTE.value: "Tier 6: Prior Note (Format Only)",
-}
-
-REFERENCE_TONBO_PEERS = [
-    PeerMultiple(name="DataPatterns", peer_group="narrow", pe=48.0, pb=8.5, ev_ebitda=32.0),
-    PeerMultiple(name="ParasDefence", peer_group="narrow", pe=56.0, pb=7.5, ev_ebitda=36.0),
-    PeerMultiple(name="ZenTech", peer_group="narrow", pe=52.0, pb=9.5, ev_ebitda=34.0),
-    PeerMultiple(name="BEL", peer_group="broad", pe=42.0, pb=10.0, ev_ebitda=28.0),
-    PeerMultiple(name="HAL", peer_group="broad", pe=38.0, pb=9.0, ev_ebitda=26.0),
-]
+# Tier 6 Reference Templates (layout and formula reference ONLY — never primary factual evidence)
+REFERENCE_OUTPUT_DIR = config.ROOT / "usecase 2_IPO Working Note" / "04 Expected Output"
+REFERENCE_EXCEL_TEMPLATE = REFERENCE_OUTPUT_DIR / "Tonbo imaging India limited.xlsx"
+REFERENCE_DOCX_TEMPLATE = REFERENCE_OUTPUT_DIR / "Tonbo imaging India limited.docx"
 
 
 class CaseNotFoundError(LookupError):
@@ -105,6 +97,12 @@ class CaseDeliverableBundle:
     policy_report: Optional[PolicyEvalReport] = None
     issue_params: dict[str, Any] = field(default_factory=dict)
     anchor_info: dict[str, Any] = field(default_factory=dict)
+    board_of_directors: list[dict[str, Any]] = field(default_factory=list)
+    nav_per_share: dict[str, Any] = field(default_factory=dict)
+    shareholding: dict[str, Any] = field(default_factory=dict)
+    legal_disclosures: Optional[dict[str, Any]] = None
+    market_snapshot: dict[str, Any] = field(default_factory=dict)
+    reference_templates: dict[str, Any] = field(default_factory=dict)
 
 
 def _safe_json(raw: Optional[str], default: Any) -> Any:
@@ -184,11 +182,13 @@ def load_deliverable_bundle(db: Session, case_id: str) -> CaseDeliverableBundle:
     is_synthetic = False
     for d in docs_rows:
         meta = _safe_json(d.meta_json, {})
-        if "fixture" in d.filename.lower():
+        if meta.get("is_synthetic") is True or "fixture" in d.filename.lower():
             is_synthetic = True
+        doc_type = d.document_type or meta.get("document_type") or infer_document_type(d.filename, SourceTier(d.source_tier))
         documents.append({
             "doc_id": d.id,
             "filename": d.filename,
+            "document_type": doc_type,
             "sha256": d.sha256,
             "source_tier": d.source_tier,
             "tier_label": TIER_LABELS.get(d.source_tier, f"Tier {d.source_tier}"),
@@ -199,6 +199,9 @@ def load_deliverable_bundle(db: Session, case_id: str) -> CaseDeliverableBundle:
             "retrieval_ts": d.retrieval_ts.isoformat() if d.retrieval_ts else None,
             "page_count": d.page_count,
             "ocr_pages": meta.get("ocr_pages", []),
+            "is_stale": check_stale(d.retrieval_ts, now=d.ingestion_ts) if d.source_tier == SourceTier.PUBLIC_SNAPSHOT.value else False,
+            "is_reference_only": bool(meta.get("reference_only")) or (d.source_tier == SourceTier.PRIOR_NOTE.value),
+            "non_reliance_caveat": meta.get("non_reliance_caveat"),
         })
 
     # Overrides (ordered chronologically; latest wins per field)
@@ -233,10 +236,17 @@ def load_deliverable_bundle(db: Session, case_id: str) -> CaseDeliverableBundle:
     for f in fact_rows:
         tier = docs_by_id[f.doc_id].source_tier if f.doc_id in docs_by_id else 99
         val = _safe_json(f.value_json, f.value_json)
+        if f.section_id and f.page_number is not None:
+            pg_sec = f"{f.section_id} (p.{f.page_number})"
+        elif f.page_number is not None:
+            pg_sec = f"p.{f.page_number}"
+        else:
+            pg_sec = f.section_id or "N/A"
         item = {
             "id": f.id,
             "doc_id": f.doc_id,
             "field": f.field,
+            "field_name": f.field,
             "value": val,
             "unit": f.unit,
             "period": f.period,
@@ -244,6 +254,7 @@ def load_deliverable_bundle(db: Session, case_id: str) -> CaseDeliverableBundle:
             "source_file": f.source_file,
             "page_number": f.page_number,
             "section_id": f.section_id,
+            "page_or_section": pg_sec,
             "raw_excerpt": f.raw_excerpt,
             "confidence": float(f.confidence),
             "validation_status": f.validation_status,
@@ -399,6 +410,13 @@ def load_deliverable_bundle(db: Session, case_id: str) -> CaseDeliverableBundle:
         entity_graph=entity_graph,
         anomalies=anomalies,
         audit_events=audit_events,
+        reference_templates={
+            "excel_template": str(REFERENCE_EXCEL_TEMPLATE),
+            "excel_template_exists": REFERENCE_EXCEL_TEMPLATE.is_file(),
+            "docx_template": str(REFERENCE_DOCX_TEMPLATE),
+            "docx_template_exists": REFERENCE_DOCX_TEMPLATE.is_file(),
+            "usage_rule": "Layout and formula reference ONLY — never primary factual evidence.",
+        },
     )
 
     _populate_verified_analytics(db, bundle)
@@ -418,6 +436,23 @@ def _get_best_val(bundle: CaseDeliverableBundle, field: str, period: Optional[st
         if vc.metric_key == field and (period is None or vc.period == period):
             return vc.value, "EXTRACTED"
     return None, "MISSING_FIELD"
+
+
+def _resolve_active_issue_mode(bundle: CaseDeliverableBundle) -> tuple[str, bool]:
+    """Read the latest pipeline run or human override issue_mode ('MAINBOARD' | 'SME') & is_tech_led."""
+    issue_mode = "MAINBOARD"
+    is_tech_led = False
+    for ev in bundle.audit_events:
+        pl = ev.get("payload") or {}
+        if ev.get("event_type") in ("PIPELINE_STARTED", "AGENT_05_COMPLETED") and pl.get("issue_mode") in ("MAINBOARD", "SME"):
+            issue_mode = str(pl["issue_mode"])
+        if ev.get("event_type") == "PIPELINE_STARTED" and "is_tech_led" in pl:
+            is_tech_led = bool(pl["is_tech_led"])
+    if "issue_mode" in bundle.override_by_field:
+        ov_mode = str(bundle.override_by_field["issue_mode"]["new_value"]).strip().upper()
+        if ov_mode in ("MAINBOARD", "SME"):
+            issue_mode = ov_mode
+    return issue_mode, is_tech_led
 
 
 def _populate_verified_analytics(db: Session, bundle: CaseDeliverableBundle) -> None:
@@ -452,12 +487,101 @@ def _populate_verified_analytics(db: Session, bundle: CaseDeliverableBundle) -> 
 
     # Anchor details
     anc_timing, anc_prov = _get_best_val(bundle, "anchor_allocation_timing", "IPO")
+    anc_sum, _ = _get_best_val(bundle, "anchor_book_summary", "IPO")
     anc_docs = [d for d in bundle.documents if d["source_tier"] == SourceTier.ANCHOR.value]
     bundle.anchor_info = {
         "timing": (anc_timing, anc_prov),
         "documents": anc_docs,
-        "allocations": [],  # Populated when granular investor allocation facts are ingested
+        "allocations": anc_sum.get("allocations", []) if isinstance(anc_sum, dict) else [],
+        "summary": {k: v for k, v in anc_sum.items() if k != "allocations"} if isinstance(anc_sum, dict) else None,
     }
+
+    # Populate Board, NAV, Shareholding, Legal, and Tier 5 Public Market Snapshot metadata
+    board_v, _ = _get_best_val(bundle, "board_of_directors", "IPO")
+    if isinstance(board_v, list):
+        bundle.board_of_directors = board_v
+    nav_fy26, _ = _get_best_val(bundle, "nav_per_share", PERIOD_FY26)
+    nav_stub, _ = _get_best_val(bundle, "nav_per_share", PERIOD_Q1_FY27_STUB)
+    if nav_fy26 is not None or nav_stub is not None:
+        bundle.nav_per_share = {PERIOD_FY26: _to_float(nav_fy26), PERIOD_Q1_FY27_STUB: _to_float(nav_stub)}
+    legal_v, _ = _get_best_val(bundle, "legal_disclosures", "IPO")
+    if isinstance(legal_v, dict):
+        bundle.legal_disclosures = legal_v
+    bundle.shareholding = {
+        "promoter_pre_pct": _to_float(_get_best_val(bundle, "promoter_shareholding_pre_issue", "IPO")[0]),
+        "promoter_post_pct": _to_float(_get_best_val(bundle, "promoter_shareholding_post_issue", "IPO")[0]),
+        "ofs_free_float_pct": _to_float(_get_best_val(bundle, "post_issue_free_float_pct", "IPO")[0]),
+        "public_post_offer_pct": _to_float(_get_best_val(bundle, "public_shareholding_post_issue_pct", "IPO")[0]),
+    }
+
+    t5_docs = [d for d in bundle.documents if d["source_tier"] == SourceTier.PUBLIC_SNAPSHOT.value]
+    gmp_v, gmp_prov = _get_best_val(bundle, "gmp_inr", "PUBLIC_SNAPSHOT")
+    gmp_f = _to_float(gmp_v)
+    cap_f_snap = _to_float(cap_v)
+    gmp_pct = (gmp_f / cap_f_snap * 100.0) if (gmp_f is not None and cap_f_snap and cap_f_snap > 0) else None
+    sub_v, sub_prov = _get_best_val(bundle, "subscription_snapshot", "PUBLIC_SNAPSHOT")
+    urls_v, _ = _get_best_val(bundle, "public_snapshot_urls", "PUBLIC_SNAPSHOT")
+    if t5_docs or gmp_f is not None or sub_v is not None:
+        primary_t5 = t5_docs[0] if t5_docs else {}
+        bundle.market_snapshot = {
+            "gmp_inr": gmp_f,
+            "gmp_pct": gmp_pct,
+            "gmp_provenance": gmp_prov,
+            "subscription": sub_v if isinstance(sub_v, dict) else None,
+            "subscription_provenance": sub_prov,
+            "urls": urls_v if isinstance(urls_v, list) else [],
+            "source": primary_t5.get("source_owner") or primary_t5.get("filename") or "Tier 5 Public Snapshot",
+            "filename": primary_t5.get("filename"),
+            "retrieval_ts": primary_t5.get("retrieval_ts"),
+            "is_stale": bool(any(d.get("is_stale") for d in t5_docs)),
+            "non_reliance_caveat": primary_t5.get("non_reliance_caveat") or DEFAULT_NON_RELIANCE_CAVEAT,
+        }
+
+    # For clean (non-synthetic) cases, reconstruct rich real analytics directly from DB FactRecords + human Overrides
+    if not bundle.is_synthetic_fixture:
+        tonbo_inps = build_tonbo_analysis_inputs_from_db(db, bundle.case_id)
+        fin_periods = tonbo_inps["periods"]
+        bundle.financial_periods = fin_periods
+        if fin_periods:
+            bundle.financial_report = analyze_financials(fin_periods)
+        val_inp = tonbo_inps.get("valuation_inputs")
+        if val_inp is not None:
+            # Apply approved human overrides non-destructively
+            if "price_band_floor" in bundle.override_by_field:
+                ov_fl = _to_float(bundle.override_by_field["price_band_floor"]["new_value"])
+                if ov_fl is not None:
+                    val_inp.price_floor = ov_fl
+            if "price_band_cap" in bundle.override_by_field:
+                ov_cp = _to_float(bundle.override_by_field["price_band_cap"]["new_value"])
+                if ov_cp is not None:
+                    val_inp.price_cap = ov_cp
+            if "fresh_issue_size" in bundle.override_by_field:
+                ov_fr = _to_float(bundle.override_by_field["fresh_issue_size"]["new_value"])
+                if ov_fr is not None:
+                    val_inp.fresh_issue_size_mn = ov_fr
+            bundle.valuation_inputs = val_inp
+            bundle.valuation_report = analyze_valuation(val_inp)
+        has_policy_claims = any(vc.owner_agent == "agent_05_policy" for vc in bundle.verified_claims)
+        has_policy_doc = any(d["source_tier"] == SourceTier.INVESTMENT_POLICY.value for d in bundle.documents)
+        if has_policy_claims or has_policy_doc:
+            base_req = tonbo_inps["policy_request"]
+            active_mode, active_tech = _resolve_active_issue_mode(bundle)
+            base_req.issue_mode = active_mode
+            base_req.is_tech_led = active_tech
+            if bundle.valuation_report and bundle.valuation_report.cap.market_cap_cr.unrounded_value is not None:
+                base_req.post_issue_market_cap_cr = bundle.valuation_report.cap.market_cap_cr.unrounded_value
+                base_req.acquisition_price = bundle.valuation_report.cap.price_per_share
+            if "cme_existing_exposure_cr" in bundle.override_by_field:
+                ov_cme = _to_float(bundle.override_by_field["cme_existing_exposure_cr"]["new_value"])
+                if ov_cme is not None:
+                    base_req.existing_cme_total_cr = ov_cme
+            if "post_issue_free_float_pct" in bundle.override_by_field:
+                ov_ff = _to_float(bundle.override_by_field["post_issue_free_float_pct"]["new_value"])
+                if ov_ff is not None:
+                    base_req.post_issue_free_float_pct = ov_ff
+            enriched = _enrich_policy_request_from_db(db, bundle.case_id, base_req)
+            bundle.policy_report = evaluate_policy(enriched)
+        return
 
     # Financial periods strictly from verified facts + verified calc_lineage inputs
     period_names: list[str] = []
@@ -561,8 +685,7 @@ def _populate_verified_analytics(db: Session, bundle: CaseDeliverableBundle) -> 
             mc_mn = _to_float((cap_pe_claim.calc_lineage.get("inputs") or {}).get("market_cap_mn"))
             if ev_mn is not None and mc_mn is not None:
                 net_debt = ev_mn - mc_mn
-                # Standard Tonbo verified debt/cash split (180 / 420) when net_debt == -240, else net_debt
-                if abs(net_debt - (-240.0)) < 1e-6:
+                if bundle.is_synthetic_fixture and abs(net_debt - (-240.0)) < 1e-6:
                     debt_mn, cash_mn = 180.0, 420.0
                 elif net_debt >= 0:
                     debt_mn, cash_mn = net_debt, 0.0
@@ -570,11 +693,11 @@ def _populate_verified_analytics(db: Session, bundle: CaseDeliverableBundle) -> 
                     debt_mn, cash_mn = 0.0, abs(net_debt)
 
         peers: list[PeerMultiple] = []
-        if narrow_claim and narrow_claim.calc_lineage:
+        if bundle.is_synthetic_fixture and narrow_claim and narrow_claim.calc_lineage:
             n_inps = narrow_claim.calc_lineage.get("inputs") or {}
             med_pe = _to_float(n_inps.get("peer_multiple") if n_inps.get("peer_multiple") is not None else n_inps.get("narrow_median_pe"))
             if med_pe is not None and abs(med_pe - 52.0) < 1e-6:
-                peers = list(REFERENCE_TONBO_PEERS)
+                peers = list(SYNTHETIC_FIXTURE_PEERS)
 
         val_inp = ValuationInputs(
             price_floor=floor_f,
@@ -602,37 +725,23 @@ def _populate_verified_analytics(db: Session, bundle: CaseDeliverableBundle) -> 
             cap_mc_cr = bundle.valuation_report.cap.market_cap_cr.unrounded_value
         prof_3y_val, _ = _get_best_val(bundle, "restated_profitability_3y", "FY2023-FY2025")
 
-        if has_policy_claims:
-            # All 7 policy rules were executed and verified in pipeline; apply current DB overrides & OCR checks
+        if bundle.is_synthetic_fixture and has_policy_claims:
             pat_3y = [210.0, 310.0, 445.0] if prof_3y_val is not False else None
-            base_req = PolicyEvalRequest(
-                credit_rating="CRISIL A+",
-                rating_outlook="Stable",
-                post_issue_market_cap_cr=cap_mc_cr if cap_mc_cr is not None else 2850.0,
+            base_req = synthetic_fixture_policy_request(
+                cap_mc_cr=cap_mc_cr,
+                cap_price=cap_f,
                 pat_last_3_fys=pat_3y,
-                post_issue_free_float_pct=25.0,
-                bank_post_issue_holding_pct=0.45,
-                industry_group_allotment_cr=35.0,
-                stop_loss_trigger_pct=5.0,
-                stop_loss_armed=True,
-                acquisition_price=cap_f if cap_f is not None else 480.0,
-                exposure_limits=ExposureLimitsInput(
-                    proposed_allotment_cr=35.0,
-                    existing_issuer_exposure_cr=0.0,
-                    issuer_limit_cr=50.0,
-                    existing_group_exposure_cr=10.0,
-                    group_limit_cr=50.0,
-                    existing_annual_cme_cr=200.0,
-                    annual_cme_limit_cr=500.0,
-                ),
             )
         else:
-            # Policy doc ingested without pipeline run: evaluate only what's verified; missing fields -> MANUAL_REVIEW
+            # Clean / non-synthetic case: evaluate strictly from verified inputs; missing fields -> MANUAL_REVIEW
             base_req = PolicyEvalRequest(
                 post_issue_market_cap_cr=cap_mc_cr,
                 acquisition_price=cap_f,
             )
 
+        active_mode, active_tech = _resolve_active_issue_mode(bundle)
+        base_req.issue_mode = active_mode
+        base_req.is_tech_led = active_tech
         enriched = _enrich_policy_request_from_db(db, bundle.case_id, base_req)
         bundle.policy_report = evaluate_policy(enriched)
 

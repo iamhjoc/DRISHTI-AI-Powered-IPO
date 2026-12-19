@@ -7,16 +7,53 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..core.enums import ClaimTag, PolicyResult, SourceTier
-from ..db.models import DocumentArtifact, EntityGraphRecord, ExceptionItem
+from ..db.models import CaseFile, DocumentArtifact, EntityGraphRecord, ExceptionItem, FactRecord
+from ..ingestion.registry import is_synthetic_case
+from ..ingestion.tonbo_extractors import build_tonbo_analysis_inputs_from_db
 from ..schemas.claims import CalcLineage, Citation
 from ..services.audit_log import record_event
 from .contracts import DraftClaimSpec, ForensicRelationshipData, PipelineRunConfig, persist_draft_claim
+from .discovery_agents import _best_fact, _citation_from_fact
 from .llm_adapter import LLMAdapter
 
 
 def run_agent_07_detective(db: Session, case_id: str, cfg: PipelineRunConfig) -> dict[str, Any]:
-    """Agent 07: Builds networkx entity-resolution graph, persists JSON in SQLite, runs 5 anomaly rules."""
-    fd = cfg.forensic_data or ForensicRelationshipData()
+    """Agent 07: Builds networkx entity-resolution graph, persists JSON in SQLite, runs forensic anomaly rules."""
+    is_syn = is_synthetic_case(db, case_id)
+    tonbo_inps: dict[str, Any] = {}
+    if cfg.forensic_data is not None:
+        fd = cfg.forensic_data
+    elif is_syn:
+        fd = ForensicRelationshipData()
+    else:
+        case = db.get(CaseFile, case_id)
+        tonbo_inps = build_tonbo_analysis_inputs_from_db(db, case_id)
+        board = tonbo_inps.get("board_of_directors") or []
+        proms = tonbo_inps.get("promoters") or []
+        legal = tonbo_inps.get("legal_disclosures") or {}
+        bank_lenders = tonbo_inps.get("bank_lenders") or []
+        litigants = []
+        if isinstance(legal, dict) and legal.get("singapore_high_court_suit"):
+            litigants.append({"name": "Harshad Ajit Lahoti (Singapore High Court Suit)", "claim_mn": None})
+        if isinstance(legal, dict) and legal.get("tax_proceedings_mn"):
+            litigants.append({"name": "Indirect/Direct Tax Authorities", "claim_mn": legal.get("tax_proceedings_mn")})
+        if isinstance(legal, dict) and legal.get("sebi_mod_complaints"):
+            litigants.append({"name": "SEBI / MoD / DPIIT Complaints (Mar 2026)", "claim_mn": None})
+        suppliers = (
+            [{"name": "CEAQ Technologies Pte. Ltd. (CEAQ Singapore)", "shared_directors": [], "address": "Singapore"}]
+            if isinstance(legal, dict) and legal.get("singapore_high_court_suit")
+            else []
+        )
+        fd = ForensicRelationshipData(
+            issuer=case.issuer if case else "Unknown Issuer",
+            promoters=proms,
+            directors=board,
+            auditors=[{"name": "Kalyanasundaram and Associates", "status": "CURRENT", "resigned_pre_ipo": False}] if board else [],
+            lenders=bank_lenders,
+            customers=[],
+            suppliers=suppliers,
+            litigants=litigants,
+        )
     G = nx.MultiDiGraph()
 
     issuer_id = f"issuer:{fd.issuer}"
@@ -118,6 +155,23 @@ def run_agent_07_detective(db: Session, case_id: str, cfg: PipelineRunConfig) ->
             "detail": f"Pre-IPO shareholder cluster detected: {cl}.",
         })
 
+    # Clean Tonbo cited governance/litigation nexus (active MD/CEO, Nominee Director & Selling Shareholder/Supplier in Singapore HC suit)
+    if cfg.forensic_data is None and not is_syn:
+        legal = tonbo_inps.get("legal_disclosures") or {}
+        if isinstance(legal, dict) and legal.get("has_material_legal_cases"):
+            suit = legal.get("singapore_high_court_suit") or {}
+            if suit:
+                anomalies.append({
+                    "rule": "INSIDER_AND_COUNTERPARTY_LITIGATION_NEXUS",
+                    "evidence_type": "CITED_FACT",
+                    "severity": "HIGH",
+                    "detail": (
+                        "Singapore High Court civil suit by Harshad Ajit Lahoti names Issuer, Top-10 Supplier/Selling Shareholder "
+                        "CEAQ Singapore, MD/CEO Arvind Kondangi Lakshmikumar, and Nominee Director Amit Dilip Shah (RHP p. 448); "
+                        "separate stayed FIR against Independent Director Rishikesha Thiruvenkata Krishnan (p. 449) & SEBI/MoD complaints (pp. 38-42)."
+                    ),
+                })
+
     graph_payload = nx.node_link_data(G)
     rec_graph = EntityGraphRecord(
         case_id=case_id,
@@ -127,16 +181,31 @@ def run_agent_07_detective(db: Session, case_id: str, cfg: PipelineRunConfig) ->
     db.add(rec_graph)
     db.flush()
 
+    fact_rows = list(
+        db.execute(
+            select(FactRecord, DocumentArtifact.source_tier)
+            .join(DocumentArtifact, FactRecord.doc_id == DocumentArtifact.id)
+            .where(FactRecord.case_id == case_id)
+        ).all()
+    )
+    grounded_row = (
+        _best_fact(fact_rows, "board_of_directors", "IPO")
+        or _best_fact(fact_rows, "legal_disclosures", "IPO")
+        or _best_fact(fact_rows, "promoters", "IPO")
+    )
     rhp_doc = db.scalar(
         select(DocumentArtifact).where(DocumentArtifact.case_id == case_id, DocumentArtifact.source_tier == SourceTier.RHP.value)
     )
-    cit = Citation(
-        source_file=rhp_doc.filename if rhp_doc else "entity_graph",
-        page_number=3 if rhp_doc and (rhp_doc.page_count or 0) >= 3 else (1 if rhp_doc else None),
-        section_id="OBJECTS OF THE ISSUE" if rhp_doc else "ENTITY_GRAPH",
-        raw_excerpt="Repayment and prepayment of borrowings; capital expenditure; general corporate purposes." if rhp_doc else "Entity relationship graph",
-        confidence_score=0.88,
-    )
+    if not is_syn and grounded_row:
+        cit = _citation_from_fact(grounded_row[0])
+    else:
+        cit = Citation(
+            source_file=rhp_doc.filename if rhp_doc else "entity_graph",
+            page_number=3 if rhp_doc and (rhp_doc.page_count or 0) >= 3 else (1 if rhp_doc else None),
+            section_id="OBJECTS OF THE ISSUE" if rhp_doc else "ENTITY_GRAPH",
+            raw_excerpt="Repayment and prepayment of borrowings; capital expenditure; general corporate purposes." if rhp_doc else "Entity relationship graph",
+            confidence_score=0.88,
+        )
 
     claims_created: list[str] = []
     # Fact claim summarizing entity graph
@@ -199,28 +268,54 @@ def run_bear_challenger(
     policy_report: dict[str, Any] | None,
     detective_res: dict[str, Any],
     llm: LLMAdapter,
+    fin_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bear Agent (Red-Team): Cash-flow risk re-ranking, challenge unverified assumptions, downside shock."""
     rhp_doc = db.scalar(
         select(DocumentArtifact).where(DocumentArtifact.case_id == case_id, DocumentArtifact.source_tier == SourceTier.RHP.value)
     )
-    cit = Citation(
-        source_file=rhp_doc.filename if rhp_doc else "bear_red_team",
-        page_number=2 if rhp_doc and (rhp_doc.page_count or 0) >= 2 else (1 if rhp_doc else None),
-        section_id="SUMMARY OF RESTATED FINANCIAL INFORMATION" if rhp_doc else "BEAR_CHALLENGE",
-        raw_excerpt="Revenue from operations for FY2025 was" if rhp_doc else "Bear downside stress model",
-        confidence_score=0.85,
+    is_syn = is_synthetic_case(db, case_id)
+    fact_rows = list(
+        db.execute(
+            select(FactRecord, DocumentArtifact.source_tier)
+            .join(DocumentArtifact, FactRecord.doc_id == DocumentArtifact.id)
+            .where(FactRecord.case_id == case_id)
+        ).all()
     )
+    fin_fact = (
+        _best_fact(fact_rows, "operating_cash_flow", "FY26")
+        or _best_fact(fact_rows, "pat", "3M ended June 30, 2026 [Stub]")
+        or _best_fact(fact_rows, "revenue_from_operations", "FY26")
+    )
+    if not is_syn and fin_fact:
+        cit = _citation_from_fact(fin_fact[0])
+    else:
+        cit = Citation(
+            source_file=rhp_doc.filename if rhp_doc else "bear_red_team",
+            page_number=2 if rhp_doc and (rhp_doc.page_count or 0) >= 2 else (1 if rhp_doc else None),
+            section_id="SUMMARY OF RESTATED FINANCIAL INFORMATION" if rhp_doc else "BEAR_CHALLENGE",
+            raw_excerpt="Revenue from operations for FY2025 was" if rhp_doc else "Bear downside stress model",
+            confidence_score=0.85,
+        )
 
     open_excs = list(db.scalars(select(ExceptionItem).where(ExceptionItem.case_id == case_id, ExceptionItem.status == "OPEN")))
     risk_items: list[tuple[int, str]] = []
     if any(e.category == "SOURCE_CONFLICT" for e in open_excs):
-        risk_items.append((100, "Unresolved RHP vs Exchange price-band conflict impacts issue sizing and cap multiples."))
+        risk_items.append((100, "Unresolved Tier source/reference conflicts (CME exposure, peer RoNW/board roles, ratio basis) require human reconciliation."))
     if policy_report and policy_report.get("overall_status") in (PolicyResult.MANUAL_REVIEW.value, PolicyResult.FAIL.value):
-        risk_items.append((95, f"Policy gate status is {policy_report['overall_status']} — blocks automated investment clearance."))
+        risk_items.append((95, f"Policy gate status is {policy_report['overall_status']} ({policy_report.get('overall_status_label', 'Manual Review')}) — blocks automated investment clearance."))
+    if fin_report:
+        fin_flags = set(fin_report.get("all_flags") or [])
+        if "PROFIT_CASH_DIVERGENCE" in fin_flags:
+            risk_items.append((92, "Severe profit-to-cash divergence: FY25/FY26 operating cash flows negative despite positive restated PAT (working-capital & receivable buildup)."))
+        if "STUB_PERIOD" in fin_flags and "NEGATIVE_PAT" in fin_flags:
+            risk_items.append((91, "Q1 FY27 (3M ended June 30, 2026 [Stub], 91 days, NON-annualised) swung to loss (PAT Rs -177.37M / Rs -17.74 Cr, EPS Rs -3.20; positive P/E blocked)."))
     if detective_res.get("anomalies"):
-        risk_items.append((90, f"{len(detective_res['anomalies'])} forensic entity-graph anomaly signal(s) require diligence."))
-    risk_items.append((70, "High customer concentration (defence/MoD tender dependence) creates working-capital and lumpiness risk."))
+        risk_items.append((90, f"{len(detective_res['anomalies'])} forensic entity-graph governance/litigation signal(s) require diligence."))
+    if not is_syn:
+        risk_items.append((80, "100% Offer for Sale (Rs 852.09 Cr net / Rs 852.18 Cr gross): Company receives zero fresh growth capital; defence/tender revenue lumpiness."))
+    else:
+        risk_items.append((70, "High customer concentration (defence/MoD tender dependence) creates working-capital and lumpiness risk."))
     risk_items.sort(key=lambda x: -x[0])
 
     claims_created: list[str] = []

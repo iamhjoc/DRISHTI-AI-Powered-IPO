@@ -16,6 +16,7 @@ from ..builders import (
     export_audit_trail_json,
     export_excel_bytes,
     export_exception_report_json,
+    export_exception_report_pdf,
     export_exception_report_xlsx,
     build_ic_note_docx,
     build_ic_note_pdf,
@@ -86,9 +87,11 @@ def _manifest(bundle) -> dict:
             "ic_note_pdf": f"/api/cases/{bundle.case_id}/deliverables/ic-note.pdf",
             "exceptions_json": f"/api/cases/{bundle.case_id}/deliverables/exceptions?format=json",
             "exceptions_xlsx": f"/api/cases/{bundle.case_id}/deliverables/exceptions?format=xlsx",
+            "exceptions_pdf": f"/api/cases/{bundle.case_id}/deliverables/exceptions.pdf",
             "audit_json": f"/api/cases/{bundle.case_id}/deliverables/audit?format=json",
             "audit_csv": f"/api/cases/{bundle.case_id}/deliverables/audit?format=csv",
         },
+        "reference_templates": bundle.reference_templates,
     }
 
 
@@ -115,10 +118,15 @@ def get_workbench_summary(case_id: str, db: Session = Depends(get_db)):
         if bundle.anchor_info.get("timing")
         else None,
         "documents": bundle.anchor_info.get("documents", []),
+        "allocations": bundle.anchor_info.get("allocations", []),
+        "summary": bundle.anchor_info.get("summary"),
     }
     res["financial_report"] = bundle.financial_report.model_dump() if bundle.financial_report else None
+    res["financial_periods"] = [p.model_dump() for p in bundle.financial_periods]
     res["valuation_report"] = bundle.valuation_report.model_dump() if bundle.valuation_report else None
     res["policy_report"] = bundle.policy_report.model_dump() if bundle.policy_report else None
+    res["market_snapshot"] = bundle.market_snapshot
+    res["exception_summary"] = build_exception_report_dict(bundle)
     res["escalated_claims"] = [
         {
             "id": c.id,
@@ -156,6 +164,8 @@ def generate_all_deliverables(case_id: str, db: Session = Depends(get_db)):
     build_ic_note_pdf(bundle, files["ic_note_pdf"])
     export_exception_report_json(bundle, files["exceptions_json"])
     export_exception_report_xlsx(bundle, files["exceptions_xlsx"])
+    exceptions_pdf_path = out_dir / f"{slug}_Exceptions_v{v}.pdf"
+    export_exception_report_pdf(bundle, exceptions_pdf_path)
     export_audit_trail_json(bundle, files["audit_json"])
     export_audit_trail_csv(bundle, files["audit_csv"])
 
@@ -166,11 +176,16 @@ def generate_all_deliverables(case_id: str, db: Session = Depends(get_db)):
         case_id=case_id,
         entity_type="case",
         entity_id=case_id,
-        payload={"version": v, "files": {k: str(p.name) for k, p in files.items()}},
+        payload={
+            "version": v,
+            "files": {k: str(p.name) for k, p in files.items()},
+            "exceptions_pdf": exceptions_pdf_path.name,
+        },
         version=v,
     )
     res = _manifest(bundle)
     res["generated_files"] = {k: str(p) for k, p in files.items()}
+    res["exceptions_pdf_path"] = str(exceptions_pdf_path)
     return res
 
 
@@ -224,7 +239,7 @@ def download_ic_note(
 @router.get("/api/cases/{case_id}/deliverables/exceptions")
 def download_exceptions(
     case_id: str,
-    format: Literal["json", "xlsx"] = Query(default="json"),
+    format: Literal["json", "xlsx", "pdf"] = Query(default="json"),
     db: Session = Depends(get_db),
 ):
     bundle = _bundle_or_404(db, case_id)
@@ -235,12 +250,24 @@ def download_exceptions(
             media_type=MEDIA_XLSX,
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
+    if format == "pdf":
+        fname = f"{_safe_slug(bundle.issuer)}_Exceptions_v{bundle.version}.pdf"
+        return Response(
+            content=export_exception_report_pdf(bundle),
+            media_type=MEDIA_PDF,
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
     return build_exception_report_dict(bundle)
 
 
 @router.get("/api/cases/{case_id}/deliverables/exceptions.xlsx")
 def download_exceptions_xlsx(case_id: str, db: Session = Depends(get_db)):
     return download_exceptions(case_id, format="xlsx", db=db)
+
+
+@router.get("/api/cases/{case_id}/deliverables/exceptions.pdf")
+def download_exceptions_pdf(case_id: str, db: Session = Depends(get_db)):
+    return download_exceptions(case_id, format="pdf", db=db)
 
 
 @router.get("/api/cases/{case_id}/deliverables/exceptions.json")

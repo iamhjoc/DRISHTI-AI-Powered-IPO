@@ -27,6 +27,8 @@ interface CommitteeDebateTabProps {
   runningPipeline: boolean;
   onRunPipeline: (opts: {
     llm_provider: 'deterministic' | 'openai' | 'gemini' | 'groq' | 'anthropic';
+    issue_mode: 'MAINBOARD' | 'SME';
+    is_tech_led: boolean;
     seed_repairable_error: boolean;
     seed_unrepairable_error: boolean;
   }) => Promise<void>;
@@ -79,6 +81,8 @@ export function CommitteeDebateTab({
   onSelectClaim,
 }: CommitteeDebateTabProps) {
   const [provider, setProvider] = useState<'deterministic' | 'openai' | 'gemini' | 'groq' | 'anthropic'>('deterministic');
+  const [issueMode, setIssueMode] = useState<'MAINBOARD' | 'SME'>('MAINBOARD');
+  const [isTechLed, setIsTechLed] = useState(false);
   const [seedRepairable, setSeedRepairable] = useState(false);
   const [seedUnrepairable, setSeedUnrepairable] = useState(false);
 
@@ -138,6 +142,27 @@ export function CommitteeDebateTab({
 
           <div className="flex flex-wrap items-center gap-3">
             <select
+              aria-label="IPO Policy Mode"
+              value={issueMode}
+              onChange={(e) => setIssueMode(e.target.value as 'MAINBOARD' | 'SME')}
+              className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+            >
+              <option value="MAINBOARD">Mainboard IPO Mode</option>
+              <option value="SME">SME IPO Mode</option>
+            </select>
+
+            {issueMode === 'MAINBOARD' && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isTechLed}
+                  onChange={(e) => setIsTechLed(e.target.checked)}
+                />
+                Tech-Led (2y PAT)
+              </label>
+            )}
+
+            <select
               aria-label="LLM Provider"
               value={provider}
               onChange={(e) => setProvider(e.target.value as typeof provider)}
@@ -172,6 +197,8 @@ export function CommitteeDebateTab({
               onClick={() =>
                 void onRunPipeline({
                   llm_provider: provider,
+                  issue_mode: issueMode,
+                  is_tech_led: isTechLed,
                   seed_repairable_error: seedRepairable,
                   seed_unrepairable_error: seedUnrepairable,
                 })
@@ -198,9 +225,26 @@ export function CommitteeDebateTab({
         </div>
 
         {lastRun && (
-          <div className="mt-3 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
-            <strong>Execution Trace ({lastRun.audit_rounds} audit round(s)):</strong>{' '}
-            <span className="font-mono">{lastRun.trace.join(' → ')}</span>
+          <div className="mt-3 space-y-2">
+            <div className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
+              <strong>Execution Trace ({lastRun.audit_rounds} audit round(s)):</strong>{' '}
+              <span className="font-mono">{lastRun.trace.join(' → ')}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950">
+              <span>
+                <strong>Decision-Support Only (Zero Automated Approval):</strong>{' '}
+                {lastRun.policy_report?.approval_routing?.routing_summary ??
+                  'IPO Committee -> CFO (or any two IC members in CFO absence)'}
+              </span>
+              {lastRun.deliverable_manifest &&
+                Array.isArray(lastRun.deliverable_manifest.unresolved_conflict_groups) &&
+                lastRun.deliverable_manifest.unresolved_conflict_groups.length > 0 && (
+                  <StatusBadge
+                    label={`${lastRun.deliverable_manifest.unresolved_conflict_groups.length} UNRESOLVED CONFLICT GROUP(S)`}
+                    tone="MANUAL_REVIEW"
+                  />
+                )}
+            </div>
           </div>
         )}
       </div>
@@ -277,7 +321,12 @@ export function CommitteeDebateTab({
                     className="rounded border border-rose-200 bg-rose-50/50 p-3 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <StatusBadge label={bc.status} />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <StatusBadge label={bc.status} />
+                        {bc.provenance_label && (
+                          <StatusBadge label={bc.provenance_label} tone={bc.claim_type} />
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => onSelectClaim(bc)}
@@ -324,7 +373,12 @@ export function CommitteeDebateTab({
                       <span className="font-mono text-[11px] font-semibold text-slate-700">
                         {cc.owner_agent}
                       </span>
-                      <StatusBadge label={cc.status} />
+                      <div className="flex items-center gap-1.5">
+                        {cc.provenance_label && (
+                          <StatusBadge label={cc.provenance_label} tone={cc.claim_type} />
+                        )}
+                        <StatusBadge label={cc.status} />
+                      </div>
                     </div>
                     <p className="mt-1 text-slate-800">{cc.statement}</p>
                     {cc.value !== undefined && cc.value !== null && (

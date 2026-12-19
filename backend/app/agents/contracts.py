@@ -66,13 +66,15 @@ class ForensicRelationshipData(BaseModel):
 
 class PipelineRunConfig(BaseModel):
     llm_provider: Literal["deterministic", "openai", "gemini", "groq", "anthropic"] = "deterministic"
-    # Optional overrides/rich inputs when RHP is synthetic fixture
+    issue_mode: Literal["MAINBOARD", "SME"] = "MAINBOARD"
+    is_tech_led: bool = False
+    # Optional overrides/rich inputs; left None in clean cases unless explicitly provided or extracted.
     periods: Optional[list[PeriodFinancials]] = None
     peers: Optional[list[PeerMultiple]] = None
-    pre_issue_shares_mn: float = 50.0
-    pre_issue_net_worth_mn: float = 1845.0
-    total_debt_mn: float = 180.0
-    cash_mn: float = 420.0
+    pre_issue_shares_mn: Optional[float] = None
+    pre_issue_net_worth_mn: Optional[float] = None
+    total_debt_mn: Optional[float] = None
+    cash_mn: Optional[float] = None
     policy_overrides: Optional[PolicyEvalRequest] = None
     news_items: Optional[list[NewsItemInput]] = None
     sentiment_signals: Optional[list[SentimentSignalInput]] = None
@@ -80,6 +82,13 @@ class PipelineRunConfig(BaseModel):
     # Deterministic testing hooks for Gate 3 audit/repair/escalation
     seed_repairable_error: bool = False
     seed_unrepairable_error: bool = False
+
+
+PROVENANCE_LABEL_BY_TAG: dict[ClaimTag, Literal["[Verified Fact]", "[System Calculation]", "[AI Narrative]"]] = {
+    ClaimTag.EXTRACTED: "[Verified Fact]",
+    ClaimTag.CALCULATED: "[System Calculation]",
+    ClaimTag.AI_SYNTHESIS: "[AI Narrative]",
+}
 
 
 class DraftClaimSpec(BaseModel):
@@ -93,6 +102,7 @@ class DraftClaimSpec(BaseModel):
     calc_lineage: Optional[CalcLineage] = None
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     scope: Literal["CITED_FACT", "CALCULATED_FACT", "CONTEXTUAL_ONLY", "LABELED_HYPOTHESIS"] = "CITED_FACT"
+    provenance_label: Optional[Literal["[Verified Fact]", "[System Calculation]", "[AI Narrative]"]] = None
     metric_key: Optional[str] = None
     audit_metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -130,7 +140,13 @@ def persist_draft_claim(db: Session, case_id: str, spec: DraftClaimSpec) -> Clai
         confidence=spec.confidence,
     )
     rec = claim_service.create_claim(db, case_id, cc)
-    rec.audit_notes = json.dumps({"scope": spec.scope, "metric_key": spec.metric_key, **spec.audit_metadata})
+    prov_label = spec.provenance_label or PROVENANCE_LABEL_BY_TAG[spec.claim_type]
+    rec.audit_notes = json.dumps({
+        "scope": spec.scope,
+        "provenance_label": prov_label,
+        "metric_key": spec.metric_key,
+        **spec.audit_metadata,
+    })
     db.flush()
     return rec
 

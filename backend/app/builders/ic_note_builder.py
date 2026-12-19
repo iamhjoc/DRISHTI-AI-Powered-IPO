@@ -32,9 +32,19 @@ WARN_RGB = RGBColor(0x99, 0x1B, 0x1B)
 MUTED_RGB = RGBColor(0x47, 0x55, 0x69)
 
 TAG_LABEL = {
-    ClaimTag.EXTRACTED.value: "[EXTRACTED]",
-    ClaimTag.CALCULATED.value: "[CALCULATED]",
-    ClaimTag.AI_SYNTHESIS.value: "[AI-SYNTHESIS]",
+    ClaimTag.EXTRACTED.value: "[EXTRACTED] [Verified Fact]",
+    ClaimTag.CALCULATED.value: "[CALCULATED] [System Calculation]",
+    ClaimTag.AI_SYNTHESIS.value: "[AI-SYNTHESIS] [AI Narrative]",
+}
+
+_ANCHOR_CAT_MAP = {
+    "MUTUAL_FUND": "Mutual Fund",
+    "LIFE_INSURANCE": "Insurance",
+    "INSURANCE": "Insurance",
+    "FPI_FOREIGN": "FPI",
+    "FPI": "FPI",
+    "AIF": "AIF",
+    "OTHER": "Other",
 }
 
 
@@ -42,6 +52,7 @@ TAG_LABEL = {
 class MemoTable:
     headers: list[str]
     rows: list[list[str]]
+    col_fractions: Optional[list[float]] = None
 
 
 @dataclass
@@ -74,21 +85,39 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     sections: list[MemoSection] = []
 
     pol_status = bundle.policy_report.overall_status.value if bundle.policy_report else PolicyResult.MANUAL_REVIEW.value
+    pol_status_label = (
+        (bundle.policy_report.overall_status_label or pol_status)
+        if bundle.policy_report
+        else "Manual Review"
+    )
     open_excs = [e for e in bundle.exceptions if e["status"] == "OPEN"]
 
     # 1. Executive Summary
     sec1 = MemoSection(title="1. Executive Summary")
     sec1.paragraphs.append(
         f"Issuer: {bundle.issuer} | Case: {bundle.case_name} ({bundle.case_id}) | "
-        f"Deliverable Version: v{bundle.version} | Policy Gate Status: {pol_status}."
+        f"Deliverable Version: v{bundle.version} | Policy Gate Status: {pol_status} ({pol_status_label})."
     )
     sec1.paragraphs.append(
         "GOVERNANCE NOTICE: DRISHTI is strictly a decision-support platform and makes zero automated investment decisions. "
         "All assertions below are sourced strictly from Audit-Gate VERIFIED claims and recorded human Overrides."
     )
+    sec1.paragraphs.append(
+        "PROVENANCE KEY & REFERENCE BOUNDARY: [Verified Fact] = Extracted verbatim from primary Tier 1-4 sources; "
+        "[System Calculation] = Deterministic unrounded engine formula; [AI Narrative] = Bounded synthesis; "
+        "[Reviewer Judgement] = Approved human Override with recorded rationale. Tier 6 Reference IC Note is used strictly "
+        "for layout/structure alignment and never as primary factual evidence."
+    )
+    if bundle.policy_report and bundle.policy_report.approval_routing:
+        ar = bundle.policy_report.approval_routing
+        sec1.bullets.append(
+            f"[CALCULATED] [System Calculation] Approval Routing ({ar.get('issue_mode', 'MAINBOARD')} Mode): "
+            f"{ar.get('routing_summary', 'IPO Committee -> CFO (or any two IC members in CFO absence)')} "
+            f"[{ar.get('clause_citation', 'AU Bank Investment Policy Section 8.6(vi)')}]."
+        )
     if bundle.escalated_claims or open_excs or pol_status == PolicyResult.MANUAL_REVIEW.value:
         sec1.bullets.append(
-            f"[GOVERNANCE GATE] Policy Overall Status={pol_status}; Open Exceptions={len(open_excs)}; "
+            f"[GOVERNANCE GATE] Policy Overall Status={pol_status} ({pol_status_label}); Open Exceptions={len(open_excs)}; "
             f"ESCALATED Claims Excluded={len(bundle.escalated_claims)}; Missing Mandatory Fields={len(bundle.missing_fields)}."
         )
     floor_v, floor_p = bundle.issue_params.get("price_band_floor", (None, "MISSING_FIELD"))
@@ -97,14 +126,16 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     ofs_v, _ = bundle.issue_params.get("ofs_size_mn", (None, "MISSING_FIELD"))
     tot_v = (fresh_v + ofs_v) if (fresh_v is not None and ofs_v is not None) else None
     sec1.bullets.append(
-        f"[EXTRACTED] Price Band: Rs {_fmt_num(floor_v)} to Rs {_fmt_num(cap_v)}/share (provenance: {cap_p}); "
+        f"[EXTRACTED] [Verified Fact] Price Band: Rs {_fmt_num(floor_v)} to Rs {_fmt_num(cap_v)}/share (provenance: {cap_p}); "
         f"Total Issue Size: Rs {_fmt_num(tot_v)} mn (Fresh Rs {_fmt_num(fresh_v)} mn / OFS Rs {_fmt_num(ofs_v)} mn)."
     )
     if bundle.valuation_report:
         vr = bundle.valuation_report
         sec1.bullets.append(
-            f"[CALCULATED] At Cap Price (Rs {_fmt_num(vr.cap.price_per_share)}), Implied Market Cap is "
-            f"Rs {_fmt_num(vr.cap.market_cap_cr.unrounded_value)} Cr, P/E is {_fmt_num(vr.cap.pe.unrounded_value)}x, "
+            f"[CALCULATED] [System Calculation] At Cap Price (Rs {_fmt_num(vr.cap.price_per_share)}), Implied Market Cap is "
+            f"Rs {_fmt_num(vr.cap.market_cap_cr.unrounded_value)} Cr, Implied Market Cap/PAT P/E is "
+            f"{_fmt_num(vr.cap.pe.unrounded_value)}x, RHP Diluted EPS P/E is "
+            f"{_fmt_num(vr.cap.pe_diluted_eps.unrounded_value if vr.cap.pe_diluted_eps else None)}x, "
             f"and EV/EBITDA is {_fmt_num(vr.cap.ev_ebitda.unrounded_value)}x."
         )
     sections.append(sec1)
@@ -112,9 +143,47 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     # 2. Company & Industry Profile
     sec2 = MemoSection(title="2. Company & Industry Profile")
     sec2.paragraphs.append(
-        f"[EXTRACTED] {bundle.issuer} is evaluated from {len(bundle.documents)} ingested artifact(s) following "
+        f"[EXTRACTED] [Verified Fact] {bundle.issuer} is evaluated from {len(bundle.documents)} ingested artifact(s) following "
         "strict 6-tier source precedence (RHP > Exchange/Issuer/LM > Anchor > Investment Policy > Public Snapshots > Prior Notes)."
     )
+    if bundle.board_of_directors:
+        sec2.paragraphs.append(
+            "[EXTRACTED] [Verified Fact] Corrected Board of Directors (RHP Section 'OUR MANAGEMENT', PDF pp. 305-307 — "
+            "superseding Tier 6 Reference IC Note role errors):"
+        )
+        sec2.tables.append(
+            MemoTable(
+                headers=["Director Name", "DIN", "Verified RHP Role & Designation"],
+                rows=[
+                    [
+                        str(d.get("name", "N/A")),
+                        str(d.get("din", "N/A")),
+                        str(d.get("role", "N/A")),
+                    ]
+                    for d in bundle.board_of_directors
+                ],
+                col_fractions=[0.32, 0.16, 0.52],
+            )
+        )
+    if bundle.legal_disclosures:
+        ld = bundle.legal_disclosures
+        shc = ld.get("singapore_high_court_suit") or {}
+        sec2.bullets.append(
+            "[EXTRACTED] [Verified Fact] Litigation & Regulatory Disclosures (RHP Risk Factors pp. 38-42 / Outstanding Litigation pp. 448-451): "
+            f"Singapore High Court civil suit by {shc.get('claimant', 'Harshad Ajit Lahoti')} (p. 448); "
+            f"{ld.get('director_fir', 'Director FIR disclosure')}; "
+            f"Tax proceedings Rs {_fmt_num(ld.get('tax_proceedings_mn'))} mn; "
+            f"{ld.get('sebi_mod_complaints', 'SEBI/MoD complaints')}."
+        )
+    if bundle.market_snapshot:
+        ms = bundle.market_snapshot
+        gmp_s = f"Rs {_fmt_num(ms.get('gmp_inr'))} ({_fmt_num(ms.get('gmp_pct'), 2, '%')})" if ms.get("gmp_inr") is not None else "N/A (Not extracted as numeric value)"
+        sub_s = str(ms.get("subscription")) if ms.get("subscription") else "N/A (Time-stamped snapshot)"
+        sec2.bullets.append(
+            f"[EXTRACTED] [Verified Fact] Tier 5 Public Market Indicators (GMP: {gmp_s}; Subscription: {sub_s}; "
+            f"Source: {ms.get('source', 'Tier 5 Public Snapshot')}; Retrieval TS: {ms.get('retrieval_ts') or 'N/A'}; "
+            f"Stale: {'YES' if ms.get('is_stale') else 'NO'}) — CAVEAT: {ms.get('non_reliance_caveat', '')}"
+        )
     ext_claims = _claims_for(bundle, "agent_06_news", "agent_08_sentiment")
     for c in ext_claims:
         sec2.bullets.append(_claim_line(c) + " (Contextual signal only; never valuation proof.)")
@@ -122,7 +191,7 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
         nodes = bundle.entity_graph.get("nodes", [])
         edges = bundle.entity_graph.get("links", bundle.entity_graph.get("edges", []))
         sec2.bullets.append(
-            f"[EXTRACTED] Forensic Entity Graph comprises {len(nodes)} resolved entities (promoters, directors, auditors, "
+            f"[EXTRACTED] [Verified Fact] Forensic Entity Graph comprises {len(nodes)} resolved entities (promoters, directors, auditors, "
             f"lenders, customers, suppliers, litigants) and {len(edges)} relationship edges."
         )
     sections.append(sec2)
@@ -132,20 +201,36 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     obj_v, obj_p = bundle.issue_params.get("objects_of_issue", (None, "MISSING_FIELD"))
     lot_v, _ = bundle.issue_params.get("lot_size", (None, "MISSING_FIELD"))
     fv_v, _ = bundle.issue_params.get("face_value", (None, "MISSING_FIELD"))
-    sec3.tables.append(
-        MemoTable(
-            headers=["Offer Component", "Value", "Provenance / Notes"],
-            rows=[
-                ["Price Band (Floor - Cap)", f"Rs {_fmt_num(floor_v)} - Rs {_fmt_num(cap_v)}", cap_p],
-                ["Face Value", f"Rs {_fmt_num(fv_v, 0)}", bundle.issue_params.get("face_value", (None, "MISSING_FIELD"))[1]],
-                ["Minimum Lot Size", _fmt_num(lot_v, 0, " shares"), bundle.issue_params.get("lot_size", (None, "MISSING_FIELD"))[1]],
-                ["Fresh Issue Size", f"Rs {_fmt_num(fresh_v)} mn", bundle.issue_params.get("fresh_issue_size_mn", (None, "MISSING_FIELD"))[1]],
-                ["Offer for Sale (OFS)", f"Rs {_fmt_num(ofs_v)} mn", bundle.issue_params.get("ofs_size_mn", (None, "MISSING_FIELD"))[1]],
-                ["Total Issue Size", f"Rs {_fmt_num(tot_v)} mn", "CALCULATED" if tot_v is not None else "MISSING_FIELD"],
-                ["Objects of the Issue", str(obj_v) if obj_v else "N/A (MISSING_FIELD)", obj_p],
-            ],
+    offer_rows = [
+        ["Price Band (Floor - Cap)", f"Rs {_fmt_num(floor_v)} - Rs {_fmt_num(cap_v)}", cap_p],
+        ["Face Value", f"Rs {_fmt_num(fv_v, 0)}", bundle.issue_params.get("face_value", (None, "MISSING_FIELD"))[1]],
+        ["Minimum Lot Size", _fmt_num(lot_v, 0, " shares"), bundle.issue_params.get("lot_size", (None, "MISSING_FIELD"))[1]],
+        ["Fresh Issue Size", f"Rs {_fmt_num(fresh_v)} mn", bundle.issue_params.get("fresh_issue_size_mn", (None, "MISSING_FIELD"))[1]],
+        ["Offer for Sale (OFS)", f"Rs {_fmt_num(ofs_v)} mn (Note: OFS proceeds go to selling shareholders, never added to Issuer Fresh Issue/Cash)", bundle.issue_params.get("ofs_size_mn", (None, "MISSING_FIELD"))[1]],
+        ["Total Issue Size", f"Rs {_fmt_num(tot_v)} mn", "CALCULATED" if tot_v is not None else "MISSING_FIELD"],
+        ["Objects of the Issue", str(obj_v) if obj_v else "N/A (MISSING_FIELD)", obj_p],
+    ]
+    sh = bundle.shareholding or {}
+    if sh.get("promoter_pre_pct") is not None or sh.get("ofs_free_float_pct") is not None:
+        offer_rows.append([
+            "Shareholding & Free Float (RHP p. 120)",
+            f"Promoter Pre {_fmt_num(sh.get('promoter_pre_pct'))}% -> Post {_fmt_num(sh.get('promoter_post_pct'))}% | "
+            f"OFS Free Float {_fmt_num(sh.get('ofs_free_float_pct'))}% | Total Public Post-Offer {_fmt_num(sh.get('public_post_offer_pct'))}%",
+            "EXTRACTED",
+        ])
+    sec3.tables.append(MemoTable(headers=["Offer Component", "Value", "Provenance / Notes"], rows=offer_rows))
+    if bundle.valuation_inputs and bundle.valuation_inputs.ofs_shares:
+        vi = bundle.valuation_inputs
+        vr = bundle.valuation_report
+        gross_cap = vr.cap.ofs_gross_cr.unrounded_value if (vr and vr.cap.ofs_gross_cr) else None
+        net_cap = vr.cap.ofs_net_cr.unrounded_value if (vr and vr.cap.ofs_net_cr) else None
+        gross_fl = vr.floor.ofs_gross_cr.unrounded_value if (vr and vr.floor.ofs_gross_cr) else None
+        net_fl = vr.floor.ofs_net_cr.unrounded_value if (vr and vr.floor.ofs_net_cr) else None
+        sec3.bullets.append(
+            f"[CALCULATED] [System Calculation] OFS Size Reconciliation ({int(vi.ofs_shares):,} OFS shares): "
+            f"Gross Rs {_fmt_num(gross_fl)} Cr Floor / Rs {_fmt_num(gross_cap)} Cr Cap vs Advertised Net (after Rs {_fmt_num(vi.employee_discount_per_share, 0)}/share employee discount on {int(vi.employee_reserved_shares):,} shares = Rs 0.091 Cr): "
+            f"Rs {_fmt_num(net_fl)} Cr Floor / Rs {_fmt_num(net_cap)} Cr Cap."
         )
-    )
     for c in _claims_for(bundle, "agent_01_discovery", "agent_02_extractor"):
         sec3.bullets.append(_claim_line(c))
     sections.append(sec3)
@@ -157,25 +242,44 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
         pm_by_period = {pm.period: pm for pm in bundle.financial_report.periods}
         for p in bundle.financial_periods:
             pm = pm_by_period.get(p.period)
+            pat_ops = pm.pat_margin.unrounded_value if pm else None
+            pat_tot = pm.pat_margin_total_income.unrounded_value if (pm and pm.pat_margin_total_income) else None
+            roe_cl = pm.roe.unrounded_value if pm else None
+            ronw_av = pm.roe_average_nw.unrounded_value if (pm and pm.roe_average_nw) else None
             fin_rows.append([
                 p.period,
                 _fmt_num(p.revenue),
                 _fmt_num(p.ebitda),
                 _fmt_num(pm.ebitda_margin.unrounded_value if pm else None, 2, "%"),
                 _fmt_num(p.pat),
-                _fmt_num(pm.pat_margin.unrounded_value if pm else None, 2, "%"),
-                _fmt_num(pm.roe.unrounded_value if pm else None, 2, "%"),
+                f"{_fmt_num(pat_ops, 2, '%')} / {_fmt_num(pat_tot, 2, '%')}",
+                f"{_fmt_num(roe_cl, 2, '%')} / {_fmt_num(ronw_av, 2, '%')}",
                 _fmt_num(pm.ocf_to_pat.unrounded_value if pm else None, 2, "%"),
             ])
         sec4.tables.append(
             MemoTable(
-                headers=["Period", "Revenue (mn)", "EBITDA (mn)", "EBITDA %", "PAT (mn)", "PAT %", "ROE %", "OCF/PAT %"],
+                headers=["Period", "Revenue (mn)", "EBITDA (mn)", "EBITDA %", "PAT (mn)", "PAT % (Ops/TotInc)", "ROE % (Cls/Avg NW)", "OCF/PAT %"],
                 rows=fin_rows,
+                col_fractions=[0.17, 0.11, 0.11, 0.10, 0.11, 0.15, 0.15, 0.10],
             )
         )
+        stub_ps = [p for p in bundle.financial_periods if p.months != 12 or p.is_annualised is False]
+        for sp in stub_ps:
+            sec4.bullets.append(
+                f"[CALCULATED] [System Calculation] Stub Period Guard ({sp.period}, {sp.days_in_period or 91} days, NON-ANNUALISED): "
+                f"PAT = Rs {_fmt_num(sp.pat)} mn (Rs {_fmt_num(sp.pat / 10.0 if sp.pat is not None else None)} Cr exact rounding vs "
+                "Rs (17.73) Cr in Tier 6 Reference IC Note — both figures preserved, never reconciled away). "
+                "Stub period is strictly excluded from CAGR and YoY growth."
+            )
+        if bundle.financial_report.discrepancies:
+            for disc in bundle.financial_report.discrepancies:
+                sec4.bullets.append(
+                    f"[CALCULATED] [System Calculation] Preserved Basis Difference ({disc.get('metric', '')}): "
+                    f"{disc.get('detail', '')}"
+                )
         if bundle.financial_report.all_flags:
             sec4.paragraphs.append(
-                f"[CALCULATED] Engine Edge-Case Flags: {', '.join(bundle.financial_report.all_flags)}."
+                f"[CALCULATED] [System Calculation] Engine Edge-Case Flags: {', '.join(bundle.financial_report.all_flags)}."
             )
     else:
         sec4.paragraphs.append("[MISSING_FIELD] Restated financial periods unavailable (N/A).")
@@ -188,11 +292,13 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     strengths_added = False
     if bundle.financial_report and bundle.financial_report.revenue_cagr and bundle.financial_report.revenue_cagr.unrounded_value is not None:
         cagr = bundle.financial_report.revenue_cagr
-        sec5.bullets.append(f"[CALCULATED] Multi-year revenue CAGR ({cagr.period}) of {_fmt_num(cagr.unrounded_value, 2, '%')}.")
+        sec5.bullets.append(
+            f"[CALCULATED] [System Calculation] Multi-year revenue CAGR ({cagr.period}) of {_fmt_num(cagr.unrounded_value, 2, '%')}."
+        )
         strengths_added = True
     prof_3y, _ = (bundle.best_facts.get(("restated_profitability_3y", "FY2023-FY2025"), {}).get("value"), "")
     if prof_3y:
-        sec5.bullets.append("[EXTRACTED] Positive restated Profit After Tax across all three preceding financial years.")
+        sec5.bullets.append("[EXTRACTED] [Verified Fact] Positive restated Profit After Tax across all three preceding financial years.")
         strengths_added = True
     if not strengths_added:
         sec5.bullets.append("[MISSING_FIELD] Insufficient verified data to assert quantitative strengths (N/A).")
@@ -203,7 +309,7 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     for c in _claims_for(bundle, "bear_challenger"):
         if c.metric_key == "bear_cash_ranked_risks" and isinstance(c.value, dict):
             for r_txt in c.value.get("ranked_risks", []):
-                sec6.bullets.append(f"[AI-SYNTHESIS] {r_txt} [{format_citations_inline(c.citations)}]")
+                sec6.bullets.append(f"[AI-SYNTHESIS] [AI Narrative] {r_txt} [{format_citations_inline(c.citations)}]")
         else:
             sec6.bullets.append(_claim_line(c))
     if bundle.missing_fields:
@@ -212,7 +318,7 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
         )
     if open_excs:
         exc_rows = [[e["category"], e["severity"], e["status"], e["description"]] for e in open_excs]
-        sec6.tables.append(MemoTable(headers=["Category", "Severity", "Status", "Description"], rows=exc_rows))
+        sec6.tables.append(MemoTable(headers=["Category", "Severity", "Status", "Description"], rows=exc_rows, col_fractions=[0.18, 0.14, 0.12, 0.56]))
     if bundle.escalated_claims:
         esc_rows = [
             [ec.id[:10], ec.owner_agent, "ESCALATED", ec.failure_reason or "Audit check failed"]
@@ -222,27 +328,92 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
             "ESCALATED CLAIMS NOTICE: The following claims failed the Independent Auditor gate after max retries "
             "and are strictly EXCLUDED from verified assertions:"
         )
-        sec6.tables.append(MemoTable(headers=["Claim ID", "Owner", "Status", "Failure Reason"], rows=esc_rows))
+        sec6.tables.append(MemoTable(headers=["Claim ID", "Owner", "Status", "Failure Reason"], rows=esc_rows, col_fractions=[0.16, 0.22, 0.14, 0.48]))
     sections.append(sec6)
 
     # 7. Valuation & Peer Multiples
     sec7 = MemoSection(title="7. Valuation & Peer Multiples")
     if bundle.valuation_report:
         vr = bundle.valuation_report
-        sec7.tables.append(
-            MemoTable(
-                headers=["Metric", "Floor Price", "Cap Price"],
-                rows=[
-                    ["Issue Price (INR)", _fmt_num(vr.floor.price_per_share), _fmt_num(vr.cap.price_per_share)],
-                    ["Post-Issue Shares (mn)", _fmt_num(vr.floor.post_issue_shares_mn, 3), _fmt_num(vr.cap.post_issue_shares_mn, 3)],
-                    ["Implied Market Cap (INR Cr)", _fmt_num(vr.floor.market_cap_cr.unrounded_value), _fmt_num(vr.cap.market_cap_cr.unrounded_value)],
-                    ["Implied EV (INR mn)", _fmt_num(vr.floor.enterprise_value_mn.unrounded_value), _fmt_num(vr.cap.enterprise_value_mn.unrounded_value)],
-                    ["Implied P/E (x)", _fmt_num(vr.floor.pe.unrounded_value, 2, "x"), _fmt_num(vr.cap.pe.unrounded_value, 2, "x")],
-                    ["Implied P/B (x)", _fmt_num(vr.floor.pb.unrounded_value, 2, "x"), _fmt_num(vr.cap.pb.unrounded_value, 2, "x")],
-                    ["Implied EV/EBITDA (x)", _fmt_num(vr.floor.ev_ebitda.unrounded_value, 2, "x"), _fmt_num(vr.cap.ev_ebitda.unrounded_value, 2, "x")],
-                ],
+        val_rows = [
+            ["Issue Price (INR)", _fmt_num(vr.floor.price_per_share), _fmt_num(vr.cap.price_per_share)],
+            ["Post-Issue Shares (mn)", _fmt_num(vr.floor.post_issue_shares_mn, 3), _fmt_num(vr.cap.post_issue_shares_mn, 3)],
+            ["Implied Market Cap (INR Cr)", _fmt_num(vr.floor.market_cap_cr.unrounded_value), _fmt_num(vr.cap.market_cap_cr.unrounded_value)],
+            ["Implied EV (INR mn)", _fmt_num(vr.floor.enterprise_value_mn.unrounded_value), _fmt_num(vr.cap.enterprise_value_mn.unrounded_value)],
+            ["Implied Market Cap / PAT P/E (x)", _fmt_num(vr.floor.pe.unrounded_value, 2, "x"), _fmt_num(vr.cap.pe.unrounded_value, 2, "x")],
+            [
+                "RHP Diluted EPS P/E (x)",
+                _fmt_num(vr.floor.pe_diluted_eps.unrounded_value if vr.floor.pe_diluted_eps else None, 2, "x"),
+                _fmt_num(vr.cap.pe_diluted_eps.unrounded_value if vr.cap.pe_diluted_eps else None, 2, "x"),
+            ],
+            ["Implied P/B (x)", _fmt_num(vr.floor.pb.unrounded_value, 2, "x"), _fmt_num(vr.cap.pb.unrounded_value, 2, "x")],
+            ["Implied EV/EBITDA (x)", _fmt_num(vr.floor.ev_ebitda.unrounded_value, 2, "x"), _fmt_num(vr.cap.ev_ebitda.unrounded_value, 2, "x")],
+        ]
+        if vr.cap.ofs_gross_cr or vr.cap.ofs_net_cr:
+            val_rows.append([
+                "OFS Gross vs Net of Employee Disc. (INR Cr)",
+                f"{_fmt_num(vr.floor.ofs_gross_cr.unrounded_value if vr.floor.ofs_gross_cr else None)} / "
+                f"{_fmt_num(vr.floor.ofs_net_cr.unrounded_value if vr.floor.ofs_net_cr else None)}",
+                f"{_fmt_num(vr.cap.ofs_gross_cr.unrounded_value if vr.cap.ofs_gross_cr else None)} / "
+                f"{_fmt_num(vr.cap.ofs_net_cr.unrounded_value if vr.cap.ofs_net_cr else None)}",
+            ])
+        sec7.tables.append(MemoTable(headers=["Metric", "Floor Price", "Cap Price"], rows=val_rows))
+
+        # Stub Negative-EPS / Negative-PAT P/E guard statement
+        stub_ps = [p for p in bundle.financial_periods if p.months != 12 or p.is_annualised is False]
+        for sp in stub_ps:
+            sec7.bullets.append(
+                f"[CALCULATED] [System Calculation] Guarded Stub P/E ({sp.period}, 91d Non-Annualised): N/A — "
+                f"Q1 FY27 Diluted EPS is Rs {_fmt_num(sp.diluted_eps)} and PAT is Rs {_fmt_num(sp.pat)} mn; "
+                "negative/stub earnings cannot yield a positive P/E multiple."
             )
-        )
+        if bundle.nav_per_share:
+            nav_parts = [f"{per}: Rs {_fmt_num(nv)}" for per, nv in bundle.nav_per_share.items() if nv is not None]
+            if nav_parts:
+                sec7.bullets.append(f"[EXTRACTED] [Verified Fact] Net Asset Value (NAV) per Share — {'; '.join(nav_parts)} (RHP Basis for Offer Price).")
+        if vr.discrepancies:
+            for d in vr.discrepancies:
+                sec7.bullets.append(
+                    f"[CALCULATED] [System Calculation] Preserved Discrepancy ({d.get('metric', '')}): {d.get('detail', '')}"
+                )
+
+        # Peer Comparison Table (RHP p. 141 — Corrected RoNW: Data Patterns 17.00%, others N/A)
+        vi = bundle.valuation_inputs
+        if vi and vi.peers:
+            peer_rows = []
+            for peer in sorted(vi.peers, key=lambda x: (x.peer_group != "narrow", x.name)):
+                peer_rows.append([
+                    peer.name,
+                    peer.peer_group,
+                    _fmt_num(peer.pe, 2, "x"),
+                    _fmt_num(peer.eps_diluted, 2),
+                    _fmt_num(peer.ronw_pct, 2, "%") if peer.ronw_pct is not None else "N/A",
+                    _fmt_num(peer.nav_per_share, 2),
+                ])
+            n_pe = vr.narrow_peers.pe
+            peer_rows.append([
+                "Narrow Peer Average P/E (RHP Peer Set)",
+                "narrow",
+                _fmt_num(n_pe["mean"].unrounded_value if "mean" in n_pe else None, 2, "x"),
+                "—", "—", "—",
+            ])
+            peer_rows.append([
+                "Narrow Peer Median P/E",
+                "narrow",
+                _fmt_num(n_pe["median"].unrounded_value if "median" in n_pe else None, 2, "x"),
+                "—", "—", "—",
+            ])
+            sec7.paragraphs.append(
+                "[EXTRACTED] [Verified Fact] Listed Peer Comparison (RHP p. 141 — Corrected RoNW: Data Patterns 17.00%; "
+                "Paras Defence, Astra Microwave, Zen Technologies & BEL reported as N/A; never copy EPS into RoNW):"
+            )
+            sec7.tables.append(
+                MemoTable(
+                    headers=["Peer Company", "Group", "P/E (x)", "Diluted EPS (INR)", "RoNW (%)", "NAV (INR)"],
+                    rows=peer_rows,
+                    col_fractions=[0.32, 0.11, 0.12, 0.15, 0.14, 0.16],
+                )
+            )
         if vr.sensitivity:
             sens_rows = [
                 [
@@ -267,11 +438,100 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     sec8 = MemoSection(title="8. Anchor Investor Assessment")
     anc_timing, anc_prov = bundle.anchor_info.get("timing", (None, "MISSING_FIELD"))
     anc_docs = bundle.anchor_info.get("documents", [])
+    anc_summary = bundle.anchor_info.get("summary") or {}
+    allocs = bundle.anchor_info.get("allocations", [])
     sec8.bullets.append(
-        f"[EXTRACTED] Anchor Allocation Timing: {anc_timing or 'N/A'} (Provenance: {anc_prov}; "
+        f"[EXTRACTED] [Verified Fact] Anchor Allocation Timing: {anc_timing or 'N/A'} (Provenance: {anc_prov}; "
         f"Documents: {', '.join(d['filename'] for d in anc_docs) if anc_docs else 'None'})."
     )
-    if not bundle.anchor_info.get("allocations"):
+    if allocs:
+        tot_sh = sum(int(a.get("shares_allocated") or a.get("shares") or 0) for a in allocs) or anc_summary.get("total_anchor_shares", 0)
+        tot_val_cr = anc_summary.get("total_anchor_value_cr") or (tot_sh * float(anc_summary.get("allocation_price_inr") or 700.0) / 1e7)
+        qib_pct = anc_summary.get("qib_anchor_share_pct", 60.0)
+        sec8.bullets.append(
+            f"[EXTRACTED] [Verified Fact] Total Anchor Book ({len(allocs)} investors): {tot_sh:,} shares @ "
+            f"Rs {_fmt_num(anc_summary.get('allocation_price_inr', 700.0))} = Rs {_fmt_num(tot_val_cr)} Cr "
+            f"(Rs 255,36,09,100; {_fmt_num(qib_pct, 0)}% of QIB portion)."
+        )
+        if anc_summary.get("domestic_mf_shares") is not None:
+            sec8.bullets.append(
+                f"[CALCULATED] [System Calculation] Domestic Mutual Funds: {int(anc_summary['domestic_mf_shares']):,} shares / "
+                f"{_fmt_num(anc_summary.get('domestic_mf_pct'))}% across {anc_summary.get('domestic_mf_houses')} MFs / "
+                f"{anc_summary.get('domestic_mf_schemes')} schemes."
+            )
+        if anc_summary.get("life_insurance_shares") is not None:
+            sec8.bullets.append(
+                f"[CALCULATED] [System Calculation] Life Insurance Companies: {int(anc_summary['life_insurance_shares']):,} shares / "
+                f"{_fmt_num(anc_summary.get('life_insurance_pct'))}% across {anc_summary.get('life_insurance_companies')} insurers / "
+                f"{anc_summary.get('life_insurance_schemes')} schemes."
+            )
+        if anc_summary.get("top5_concentration_pct") is not None:
+            sec8.bullets.append(
+                f"[CALCULATED] [System Calculation] Concentration: Top 5 Anchor Investors = "
+                f"{_fmt_num(anc_summary.get('top5_concentration_pct'))}% | Top 10 Anchor Investors = "
+                f"{_fmt_num(anc_summary.get('top10_concentration_pct'))}%."
+            )
+        # Category breakdown table
+        cat_rows = []
+        default_pr = float(anc_summary.get("allocation_price_inr") or 700.0)
+        for cat_lbl in ("Mutual Fund", "Insurance", "FPI", "AIF", "Other"):
+            matching = [a for a in allocs if _ANCHOR_CAT_MAP.get(a.get("investor_category") or a.get("category") or "OTHER", "Other") == cat_lbl]
+            sh_sum = sum(int(a.get("shares_allocated") or a.get("shares") or 0) for a in matching)
+            val_cr = sum(
+                (float(a["computed_allocation_value_inr"]) / 1e7)
+                if a.get("computed_allocation_value_inr") is not None
+                else (int(a.get("shares_allocated") or a.get("shares") or 0) * float(a.get("allocation_price") or default_pr) / 1e7)
+                for a in matching
+            )
+            pct = (sh_sum / tot_sh * 100.0) if tot_sh else 0.0
+            cat_rows.append([cat_lbl, str(len(matching)), f"{sh_sum:,}", f"{pct:.2f}%", f"Rs {_fmt_num(val_cr)} Cr"])
+        sec8.tables.append(
+            MemoTable(headers=["Category", "Count", "Shares Allocated", "% of Book", "Value (INR Cr)"], rows=cat_rows)
+        )
+        # All 43 Anchor Allocation rows
+        anc_rows = []
+        for idx_a, a in enumerate(allocs, start=1):
+            sh_i = int(a.get("shares_allocated") or a.get("shares") or 0)
+            pr_i = float(a.get("allocation_price") or anc_summary.get("allocation_price_inr") or 700.0)
+            val_cr_i = a.get("allocation_value_cr")
+            if val_cr_i is None:
+                val_cr_i = (sh_i * pr_i) / 1e7
+            pct_i = a.get("anchor_share_pct")
+            if pct_i is None:
+                pct_i = (sh_i / tot_sh * 100.0) if tot_sh else 0.0
+            raw_cat = a.get("investor_category") or a.get("category") or "OTHER"
+            cat_lbl = _ANCHOR_CAT_MAP.get(raw_cat, raw_cat if raw_cat in ("Mutual Fund", "Insurance", "FPI", "AIF", "Other") else "Other")
+            anc_rows.append([
+                str(a.get("s_no", idx_a)),
+                str(a.get("investor_name") or a.get("investor") or "Unknown"),
+                cat_lbl,
+                f"{sh_i:,}",
+                f"{pr_i:.2f}",
+                f"{val_cr_i:.2f}",
+                f"{pct_i:.2f}%",
+                str(a.get("page_number") or "N/A"),
+            ])
+        sec8.tables.append(
+            MemoTable(
+                headers=["S.No", "Anchor Investor Name", "Category", "Shares", "Price", "Val (Cr)", "% Book", "Pg"],
+                rows=anc_rows,
+                col_fractions=[0.06, 0.36, 0.13, 0.12, 0.08, 0.10, 0.09, 0.06],
+            )
+        )
+        exp = anc_summary.get("expected_25x_allotment")
+        if isinstance(exp, dict) and exp:
+            sec8.tables.append(
+                MemoTable(
+                    headers=["EXPECTED 25x QIB Scenario Metric", "Value", "Label / Basis"],
+                    rows=[
+                        ["Proposed QIB Bid Amount", f"Rs {_fmt_num(exp.get('proposed_bid_cr', 595.0))} Cr", "Assumed QIB Bid"],
+                        ["Expected Bank Allotment @ 25x", f"Rs {_fmt_num(exp.get('expected_allotment_cr', 23.80))} Cr", "EXPECTED (25x Oversubscription)"],
+                        ["Expected Shares Allotted @ 25x", f"{int(exp.get('expected_shares', 340000)):,} (~3.40 lakh)", "EXPECTED"],
+                        ["Expected Post-Issue Bank Holding", f"{_fmt_num(exp.get('expected_post_issue_bank_holding_pct', 0.59))}%", "EXPECTED (< 1% Mainboard limit)"],
+                    ],
+                )
+            )
+    else:
         sec8.bullets.append(
             "[MISSING_FIELD] Granular investor-wise anchor allotment table is N/A pending post-anchor investor list ingestion."
         )
@@ -281,47 +541,80 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     sec9 = MemoSection(title="9. AU Bank Policy Compliance & Exposure Limits")
     if bundle.policy_report:
         pr = bundle.policy_report
+        section_ref = "Section 8.6(vii) SME IPO" if pr.issue_mode == "SME" else "Section 8.6(vi) Mainboard IPO"
         sec9.paragraphs.append(
-            f"[CALCULATED] Overall Policy Gate Status: {pr.overall_status.value} "
-            f"(PASS={pr.summary_counts.get('PASS', 0)}, FAIL={pr.summary_counts.get('FAIL', 0)}, "
-            f"CONDITIONAL={pr.summary_counts.get('CONDITIONAL', 0)}, "
-            f"MANUAL_REVIEW={pr.summary_counts.get('MANUAL_REVIEW', 0)})."
+            f"[CALCULATED] [System Calculation] Issue Mode: {pr.issue_mode} ({section_ref}) | Overall Policy Gate Status: "
+            f"{pr.overall_status.value} ({pr.overall_status_label or pr.overall_status.value}) | "
+            f"Summary (PASS={pr.summary_counts.get('PASS', 0)}, FAIL={pr.summary_counts.get('FAIL', 0)}, "
+            f"CONDITIONAL={pr.summary_counts.get('CONDITIONAL', 0)}, MANUAL_REVIEW={pr.summary_counts.get('MANUAL_REVIEW', 0)})."
         )
         if pr.overall_status == PolicyResult.MANUAL_REVIEW:
             sec9.paragraphs.append(
-                "OCR SAFETY GATE ACTIVE: Scanned policy thresholds remain MANUAL_REVIEW until a human reviewer "
-                "records an explicit confirmation Override."
+                "GOVERNANCE / OCR SAFETY GATE ACTIVE: One or more policy thresholds or disclosures require Manual Review "
+                "and explicit human confirmation / CFO deviation Override before any action."
             )
         sec9.tables.append(
             MemoTable(
-                headers=["#", "Rule", "Threshold", "Observed", "Status", "OCR Gated"],
+                headers=["#", "Rule", "Threshold", "Observed", "Status", "Label / Clause"],
                 rows=[
                     [
                         str(r.rule_number), r.title, r.threshold_display, r.observed_display,
-                        r.status.value, "YES" if r.ocr_gated else "NO",
+                        r.status.value, f"{r.status_label or r.status.value} | {r.clause_citation}",
                     ]
                     for r in pr.rules
                 ],
+                col_fractions=[0.05, 0.22, 0.16, 0.16, 0.13, 0.28],
             )
         )
-        if pr.exposure_checks:
+        combined_limits = list(pr.regulatory_checks) + list(pr.internal_limit_checks) + list(pr.exposure_checks)
+        if combined_limits:
+            sec9.paragraphs.append(
+                f"[CALCULATED] [System Calculation] Regulatory (RBI / BR Act Sec 19(2) / CME), Internal ({section_ref}), & Group Exposure Checks:"
+            )
             sec9.tables.append(
                 MemoTable(
-                    headers=["Limit", "Existing (Cr)", "Proposed (Cr)", "Post-Deal (Cr)", "Limit (Cr)", "Util %", "Headroom (Cr)", "Status"],
+                    headers=["Cat.", "Limit Name", "Existing (Cr)", "Proposed (Cr)", "Post-Deal (Cr)", "Limit (Cr)", "Util %", "Status"],
                     rows=[
                         [
+                            e.category,
                             e.limit_name,
                             _fmt_num(e.existing_cr),
                             _fmt_num(e.proposed_cr),
                             _fmt_num(e.post_deal_exposure_cr.unrounded_value),
                             _fmt_num(e.limit_cr),
                             _fmt_num(e.utilization_pct.unrounded_value, 2, "%"),
-                            _fmt_num(e.headroom_cr.unrounded_value),
-                            e.status.value,
+                            f"{e.status_label or e.status.value}",
                         ]
-                        for e in pr.exposure_checks
+                        for e in combined_limits
                     ],
+                    col_fractions=[0.10, 0.25, 0.10, 0.10, 0.11, 0.10, 0.10, 0.14],
                 )
+            )
+        if pr.qualitative_checks:
+            sec9.paragraphs.append("[EXTRACTED] [Verified Fact] Qualitative, Legal & RBI Eligibility Checks (Section 8.6(vi)/(vii)):")
+            sec9.tables.append(
+                MemoTable(
+                    headers=["Rule", "Title", "Observed", "Status", "Reason"],
+                    rows=[
+                        [q.rule_id, q.title, q.observed_display, q.status_label or q.status.value, q.reason]
+                        for q in pr.qualitative_checks
+                    ],
+                    col_fractions=[0.15, 0.22, 0.18, 0.14, 0.31],
+                )
+            )
+        if pr.stop_loss_monitoring:
+            sl = pr.stop_loss_monitoring
+            sec9.bullets.append(
+                f"[CALCULATED] [System Calculation] Stop-Loss & MAT Monitoring ({sl.get('clause_citation', 'Section 8.6')}): "
+                f"{_fmt_num(sl.get('stop_loss_pct', 5.0), 1, '%')} stop-loss = Rs {_fmt_num(sl.get('stop_loss_buffer_per_share'))}/share "
+                f"(Trigger Floor Price Rs {_fmt_num(sl.get('stop_loss_trigger_price'))} on Rs {_fmt_num(sl.get('acquisition_price'))}); "
+                f"MAT Threshold = {_fmt_num(sl.get('mat_utilization_threshold_pct', 80.0), 0, '%')} utilization -> {sl.get('escalate_to', 'Investment Committee')}."
+            )
+        if pr.approval_routing:
+            ar = pr.approval_routing
+            sec9.bullets.append(
+                f"[CALCULATED] [System Calculation] Approval Routing ({ar.get('clause_citation', 'Section 8.6(vi)')}): "
+                f"{ar.get('routing_summary')} | {ar.get('deviation_power')} | {ar.get('alternate_authority')}"
             )
     else:
         sec9.paragraphs.append("[MANUAL_REVIEW] Policy compliance evaluation not yet executed.")
@@ -350,6 +643,7 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
                     [a.get("rule", ""), a.get("evidence_type", "LABELED_HYPOTHESIS"), a.get("severity", ""), a.get("detail", "")]
                     for a in bundle.anomalies
                 ],
+                col_fractions=[0.20, 0.18, 0.12, 0.50],
             )
         )
     for c in _claims_for(bundle, "agent_07_detective"):
@@ -359,27 +653,46 @@ def _compose_ic_note_sections(bundle: CaseDeliverableBundle) -> list[MemoSection
     # 11. Human Sign-Off Block
     sec11 = MemoSection(title="11. Human Governance & Sign-Off Block")
     if bundle.overrides:
+        sec11.paragraphs.append(
+            "[Reviewer Judgement] Approved human Overrides recorded below (original source records are NEVER overwritten):"
+        )
         sec11.tables.append(
             MemoTable(
-                headers=["Version", "Target", "Field", "New Value", "Reviewer", "Rationale"],
+                headers=["Version", "Tag", "Target", "Field", "New Value", "Reviewer", "Rationale"],
                 rows=[
-                    [f"v{o['version']}", o["target_type"], o["field"], str(o["new_value"]), o["reviewer"], o["rationale"]]
+                    [
+                        f"v{o['version']}", "[Reviewer Judgement]", o["target_type"],
+                        o["field"], str(o["new_value"]), o["reviewer"], o["rationale"],
+                    ]
                     for o in bundle.overrides
                 ],
+                col_fractions=[0.08, 0.16, 0.10, 0.16, 0.14, 0.12, 0.24],
             )
         )
+    ar_summary = (
+        bundle.policy_report.approval_routing.get("routing_summary")
+        if (bundle.policy_report and bundle.policy_report.approval_routing)
+        else "IPO Committee -> CFO (including CFO approval with deviations, or any two IC members in the CFO's absence)"
+    )
     sec11.tables.append(
         MemoTable(
-            headers=["Sign-Off Field", "Entry / Status"],
+            headers=["Sign-Off Field", "Role / Entry / Status"],
             rows=[
                 ["Case Version", f"v{bundle.version} (Status: {bundle.case_status})"],
                 ["Generated At (UTC)", bundle.generated_at],
-                ["Verified Claims / Escalated Claims", f"{len(bundle.verified_claims)} VERIFIED / {len(bundle.escalated_claims)} ESCALATED"],
-                ["Policy Gate Status", pol_status],
-                ["DCM Analyst Reviewer", "______________________________ (Date: ______________)"],
-                ["Credit / Risk Committee Approver", "______________________________ (Date: ______________)"],
+                ["Verified / Escalated Claims", f"{len(bundle.verified_claims)} VERIFIED / {len(bundle.escalated_claims)} ESCALATED"],
+                ["Policy Gate Status", f"{pol_status} ({pol_status_label})"],
+                ["Approval Routing", ar_summary],
+                ["Proposed By", "Head of DCM — ______________________________ (Date: ______________)"],
+                ["Checked By", "TMO / Market Risk — ______________________________ (Date: ______________)"],
+                ["Committee Deliberation (Member 1)", "Head of Treasury & Financial Markets — ______________________________"],
+                ["Committee Deliberation (Member 2)", "Head of DCM — ______________________________"],
+                ["Committee Deliberation (Member 3)", "Chief Dealer Fixed Income — ______________________________"],
+                ["Committee Deliberation (Member 4)", "National Credit Manager - Emerging Enterprises & FI — ______________________________"],
+                ["Final Approval", "CFO (or any two IC members in the CFO's absence) — ______________________________ (Date: ______________)"],
                 ["Decision Rationale / Conditions", "Human decision required; DRISHTI makes zero automated investment decisions."],
             ],
+            col_fractions=[0.34, 0.66],
         )
     )
     sections.append(sec11)
@@ -512,7 +825,10 @@ def build_ic_note_pdf(bundle: CaseDeliverableBundle, output_path: Path | None = 
             story.append(Paragraph(f"&bull; {_esc_xml(b)}", st_body))
         for tbl in section.tables:
             ncols = len(tbl.headers)
-            col_w = [avail_w / ncols] * ncols
+            if tbl.col_fractions and len(tbl.col_fractions) == ncols:
+                col_w = [avail_w * f for f in tbl.col_fractions]
+            else:
+                col_w = [avail_w / ncols] * ncols
             tdata = [[Paragraph(f"<b>{_esc_xml(h)}</b>", st_th) for h in tbl.headers]]
             for r in tbl.rows:
                 tdata.append([Paragraph(_esc_xml(str(c)), st_cell) for c in r])

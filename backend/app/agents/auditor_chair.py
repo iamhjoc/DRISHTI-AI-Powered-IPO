@@ -22,7 +22,7 @@ from ..db.models import CaseFile, ClaimRecord, DissentEntry, DocumentArtifact, E
 from ..schemas.claims import AuditVerdict, CalcLineage, Citation
 from ..services import claim_service
 from ..services.audit_log import record_event
-from .contracts import DraftClaimSpec, load_case_pages, persist_draft_claim
+from .contracts import PROVENANCE_LABEL_BY_TAG, DraftClaimSpec, load_case_pages, persist_draft_claim
 
 _SAFE_OPS = {
     ast.Add: operator.add,
@@ -91,6 +91,10 @@ def _check_citations(
                     tokens = [w for w in re.findall(r"[a-z0-9.]{4,}", excerpt.lower()) if w not in ("from", "with", "that", "this")]
                     if tokens and not any(tok in norm_page for tok in tokens[:5]):
                         return f"Check 1 (Citation): Excerpt not grounded on {src} p.{pg}."
+    if docs_by_name:
+        known_tiers = [docs_by_name[c.get("source_file", "")].source_tier for c in citations if c.get("source_file", "") in docs_by_name]
+        if known_tiers and all(t == SourceTier.PRIOR_NOTE.value for t in known_tiers):
+            return "Check 1 (Citation): Tier 6 Format Reference document cannot be sole factual citation."
     return None
 
 
@@ -100,7 +104,33 @@ def _check_math(claim: ClaimRecord) -> str | None:
     if not claim.calc_lineage_json:
         return "Check 2 (Math): CALCULATED claim missing calc_lineage."
     lin = CalcLineage.model_validate_json(claim.calc_lineage_json)
+    notes = json.loads(claim.audit_notes or "{}")
+    metric_key = str(notes.get("metric_key") or "").lower()
+    is_pe_claim = lin.unit == "x" and (
+        bool(re.search(r"(?:^|_)pe(?:$|_)", metric_key))
+        or "/ diluted_eps" in lin.formula
+        or "/ pat_mn" in lin.formula
+        or "/diluted_eps" in lin.formula
+        or "/pat_mn" in lin.formula
+    )
+    if (
+        is_pe_claim
+        and any(f in lin.flags for f in ("NEGATIVE_DENOMINATOR", "NEGATIVE_EPS", "STUB_PERIOD", "NON_ANNUALISED", "NON_ANNUALISED_EPS"))
+        and lin.unrounded_value is not None
+    ):
+        return "Check 2 (Math): Guard violation — P/E cannot be computed from negative/stub earnings or EPS."
+    if (
+        is_pe_claim
+        and (
+            ("diluted_eps" in lin.inputs and lin.inputs["diluted_eps"] <= 0.0)
+            or ("pat_mn" in lin.inputs and lin.inputs["pat_mn"] <= 0.0)
+        )
+        and lin.unrounded_value is not None
+    ):
+        return "Check 2 (Math): Guard violation — non-positive earnings/EPS denominator cannot produce P/E."
     if lin.unrounded_value is None:
+        if not lin.flags:
+            return "Check 2 (Math): Null unrounded_value requires explicit deterministic guard flag."
         return None
     try:
         recomputed = independent_eval_formula(lin.formula, lin.inputs)
@@ -152,13 +182,24 @@ def _check_cross_claim(
 def _check_scope(claim: ClaimRecord) -> str | None:
     notes = json.loads(claim.audit_notes or "{}")
     scope = notes.get("scope", "CITED_FACT")
+    prov_label = notes.get("provenance_label")
+    expected_label = PROVENANCE_LABEL_BY_TAG.get(ClaimTag(claim.claim_type))
+    if prov_label and expected_label and prov_label != expected_label:
+        return f"Check 4 (Scope): Provenance label '{prov_label}' mismatches claim_type {claim.claim_type}."
+    if claim.claim_type == ClaimTag.AI_SYNTHESIS.value and scope == "CALCULATED_FACT":
+        return "Check 4 (Scope): AI_SYNTHESIS claim cannot claim CALCULATED_FACT scope."
     if claim.owner_agent in ("agent_06_news", "agent_08_sentiment"):
         if scope != "CONTEXTUAL_ONLY" or claim.claim_type == ClaimTag.CALCULATED.value:
             return "Check 4 (Scope): External signal agent must remain CONTEXTUAL_ONLY, never valuation proof."
     if scope == "LABELED_HYPOTHESIS" and "HYPOTHESIS" not in claim.statement.upper():
         return "Check 4 (Scope): Hypothesis claim must be explicitly labeled as HYPOTHESIS."
-    if claim.owner_agent == "agent_05_policy" and notes.get("ocr_gated") and notes.get("policy_status") == PolicyResult.PASS.value:
+    if claim.owner_agent == "agent_05_policy" and notes.get("ocr_gated") and not notes.get("human_confirmed", False) and notes.get("policy_status") == PolicyResult.PASS.value:
         return "Check 4 (Scope/OCR): OCR-sourced policy rule cannot be marked PASS without human confirmation."
+    if claim.owner_agent == "agent_05_policy" and notes.get("conflict_gated") and notes.get("policy_status") == PolicyResult.PASS.value:
+        return "Check 4 (Scope/Conflict): Conflict-gated policy check cannot be marked PASS while source conflict is unresolved."
+    upper_stmt = claim.statement.upper()
+    if "AUTO-APPROVED" in upper_stmt or "FINAL INVESTMENT APPROVAL GRANTED" in upper_stmt:
+        return "Check 4 (Scope/Governance): DRISHTI is decision-support only; automated investment approval is forbidden."
     return None
 
 
@@ -210,7 +251,7 @@ def seed_defective_claims(db: Session, case_id: str, *, repairable: bool, unrepa
     rhp_doc = db.scalar(
         select(DocumentArtifact).where(DocumentArtifact.case_id == case_id, DocumentArtifact.source_tier == SourceTier.RHP.value)
     )
-    src_name = rhp_doc.filename if rhp_doc else "Tonbo_RHP_fixture.pdf"
+    src_name = rhp_doc.filename if rhp_doc else "RHP_NOT_INGESTED"
     seeded: list[str] = []
 
     if repairable:
@@ -314,6 +355,7 @@ def record_committee_dissent(
     policy_report: dict[str, Any] | None,
     detective_res: dict[str, Any],
     sent_res: dict[str, Any],
+    fin_report: dict[str, Any] | None = None,
 ) -> list[str]:
     """Committee Chair Reconciler: records genuine specialist disagreements verbatim without averaging."""
     existing_topics = {
@@ -368,6 +410,34 @@ def record_committee_dissent(
             f"Forensic graph flagged {len(detective_res['anomalies'])} anomaly rule(s) requiring diligence.",
         )
 
+    # 4. Profit-cash divergence & Q1 FY27 stub loss vs historical profitability
+    if fin_report:
+        fin_flags = set(fin_report.get("all_flags") or [])
+        if "PROFIT_CASH_DIVERGENCE" in fin_flags and "STUB_PERIOD" in fin_flags:
+            _add(
+                "Earnings Quality: Historical Restated PAT vs Cash-Flow Divergence & Q1 Stub Loss",
+                "agent_03_financial",
+                "Restated FY24-FY26 PAT remained positive each year (Rs 685.43M, Rs 727.57M, Rs 508.80M).",
+                "bear_challenger",
+                "Operating cash flow was negative in FY25 (Rs -1,361.19M) and FY26 (Rs -632.16M), and 3M ended June 30, 2026 [Stub] posted PAT loss Rs (177.37)M / Rs (17.74) Cr.",
+            )
+
+    # 5. Unresolved Tonbo Conflict Groups vs Reference Note 'No Deviation'
+    open_excs = list(db.scalars(select(ExceptionItem).where(ExceptionItem.case_id == case_id, ExceptionItem.status == "OPEN")))
+    conflict_groups = {
+        json.loads(e.details_json or "{}").get("conflict_group")
+        for e in open_excs
+        if e.details_json
+    }
+    if "GROUP_3_LEGAL_VS_NO_DEVIATION" in conflict_groups or "GROUP_1_CME_EXPOSURE" in conflict_groups:
+        _add(
+            "Governance & Exposure Conflicts: Tier 1-4 Evidence vs Tier 6 Reference Note",
+            "agent_05_policy",
+            "Tier 1 RHP legal disclosures (Singapore HC suit p. 448, tax/complaints) & Tier 4 CME PPTX (Rs 902.71 Cr) require Manual Review / CFO deviation.",
+            "agent_02_extractor",
+            "Tier 6 Reference IC Note states 'No Deviation' and Rs 2,345.66 Cr CME exposure — conflict preserved unresolved for human IC review.",
+        )
+
     return created
 
 
@@ -393,17 +463,27 @@ def run_agent_10_readiness(db: Session, case_id: str, policy_report: dict[str, A
     dissents = list(db.scalars(select(DissentEntry).where(DissentEntry.case_id == case_id)))
     overrides = list(db.scalars(select(Override).where(Override.case_id == case_id)))
     open_excs = list(db.scalars(select(ExceptionItem).where(ExceptionItem.case_id == case_id, ExceptionItem.status == "OPEN")))
+    unresolved_groups = sorted({
+        str(json.loads(e.details_json or "{}").get("conflict_group"))
+        for e in open_excs
+        if e.details_json and json.loads(e.details_json or "{}").get("conflict_group")
+    })
 
     manifest = {
         "case_id": case_id,
         "case_version": case.version if case else 1,
+        "decision_support_only": True,
+        "automated_investment_approval": False,
         "verified_claim_ids": [c.id for c in verified],
         "verified_count": len(verified),
         "escalated_count": len(escalated),
         "dissent_count": len(dissents),
         "override_count": len(overrides),
         "open_exceptions_count": len(open_excs),
+        "unresolved_conflict_groups": unresolved_groups,
         "policy_overall_status": policy_report.get("overall_status") if policy_report else None,
+        "policy_overall_status_label": policy_report.get("overall_status_label") if policy_report else None,
+        "approval_routing": policy_report.get("approval_routing") if policy_report else None,
         "ready_for_deliverables": len(verified) > 0,
     }
     record_event(db, actor="agent_10_builder", event_type="DELIVERABLE_MANIFEST_READY", case_id=case_id,

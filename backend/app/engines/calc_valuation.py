@@ -6,18 +6,24 @@ Bull/Base/Bear sensitivity ranges with full CalcResult lineage.
 """
 from __future__ import annotations
 import statistics
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 from .calc_financials import (
     CalcResult,
+    FLAG_BASIS_DISCREPANCY,
     FLAG_DIV_BY_ZERO,
     FLAG_MISSING_INPUT,
     FLAG_NEGATIVE_DENOMINATOR,
+    FLAG_NON_ANNUALISED,
+    FLAG_NON_COMPARABLE_PERIOD,
+    FLAG_STUB_PERIOD,
 )
 
 FLAG_EXCLUDED_NON_POSITIVE_PEER = "EXCLUDED_NON_POSITIVE_PEER"
 FLAG_NO_VALID_PEERS = "NO_VALID_PEERS"
 FLAG_INVALID_PRICE_BAND = "INVALID_PRICE_BAND"
+FLAG_NEGATIVE_EPS = "NEGATIVE_EPS"
+FLAG_NON_ANNUALISED_EPS = "NON_ANNUALISED_EPS"
 
 
 class PeerMultiple(BaseModel):
@@ -26,6 +32,12 @@ class PeerMultiple(BaseModel):
     pe: Optional[float] = None
     pb: Optional[float] = None
     ev_ebitda: Optional[float] = None
+    ronw_pct: Optional[float] = None
+    eps_basic: Optional[float] = None
+    eps_diluted: Optional[float] = None
+    nav_per_share: Optional[float] = None
+    revenue_mn: Optional[float] = None
+    closing_price: Optional[float] = None
 
 
 class ScenarioSpec(BaseModel):
@@ -47,6 +59,11 @@ class ValuationInputs(BaseModel):
     post_issue_shares_mn: Optional[float] = None
     pre_issue_shares_mn: Optional[float] = None
     fresh_issue_size_mn: Optional[float] = None
+    ofs_shares: Optional[float] = None
+    employee_discount_per_share: float = 0.0
+    employee_reserved_shares: float = 0.0
+    advertised_ofs_cr_floor: Optional[float] = None
+    advertised_ofs_cr_cap: Optional[float] = None
     pat_mn: Optional[float] = None
     ebitda_mn: Optional[float] = None
     net_worth_mn: Optional[float] = None
@@ -54,6 +71,12 @@ class ValuationInputs(BaseModel):
     total_debt_mn: float = 0.0
     cash_mn: float = 0.0
     financial_period: str = "FY2025"
+    period_months: int = 12
+    is_stub_period: bool = False
+    basic_eps: Optional[float] = None
+    diluted_eps: Optional[float] = None
+    reference_pe_floor: Optional[float] = None
+    reference_pe_cap: Optional[float] = None
     peers: list[PeerMultiple] = Field(default_factory=list)
     scenarios: Optional[list[ScenarioSpec]] = None
 
@@ -66,6 +89,9 @@ class PricePointValuation(BaseModel):
     market_cap_cr: CalcResult
     enterprise_value_mn: CalcResult
     pe: CalcResult
+    pe_diluted_eps: Optional[CalcResult] = None
+    ofs_gross_cr: Optional[CalcResult] = None
+    ofs_net_cr: Optional[CalcResult] = None
     pb: CalcResult
     ev_ebitda: CalcResult
 
@@ -96,6 +122,7 @@ class ValuationReport(BaseModel):
     sensitivity: list[SensitivityPoint]
     all_flags: list[str] = Field(default_factory=list)
     lineage: list[CalcResult] = Field(default_factory=list)
+    discrepancies: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _ratio(
@@ -180,9 +207,151 @@ def implied_enterprise_value(
                       period=label, unrounded_value=val, flags=[])
 
 
-def implied_pe(market_cap_mn: Optional[float], pat_mn: Optional[float], label: str = "IPO") -> CalcResult:
+def implied_pe(
+    market_cap_mn: Optional[float],
+    pat_mn: Optional[float],
+    label: str = "IPO",
+    *,
+    is_stub: bool = False,
+) -> CalcResult:
+    if is_stub:
+        inputs: dict[str, float] = {}
+        if market_cap_mn is not None:
+            inputs["market_cap_mn"] = float(market_cap_mn)
+        if pat_mn is not None:
+            inputs["pat_mn"] = float(pat_mn)
+        flags = [FLAG_STUB_PERIOD, FLAG_NON_COMPARABLE_PERIOD, FLAG_NON_ANNUALISED]
+        if pat_mn is not None and pat_mn < 0.0:
+            flags.append(FLAG_NEGATIVE_DENOMINATOR)
+        return CalcResult(
+            metric="implied_pe",
+            formula="market_cap_mn / pat_mn",
+            inputs=inputs,
+            unit="x",
+            period=label,
+            unrounded_value=None,
+            flags=sorted(set(flags)),
+        )
     return _ratio("implied_pe", "market_cap_mn / pat_mn", market_cap_mn, pat_mn,
                   "market_cap_mn", "pat_mn", "x", label)
+
+
+def implied_pe_from_eps(
+    price: float,
+    diluted_eps: Optional[float],
+    label: str = "IPO",
+    *,
+    is_stub: bool = False,
+) -> CalcResult:
+    """Compute P/E = price / diluted_eps with strict negative-EPS and non-annualised stub guards."""
+    formula = "price_per_share / diluted_eps"
+    inputs: dict[str, float] = {"price_per_share": float(price)}
+    if diluted_eps is not None:
+        inputs["diluted_eps"] = float(diluted_eps)
+    flags: list[str] = []
+    if is_stub:
+        flags.extend([FLAG_STUB_PERIOD, FLAG_NON_COMPARABLE_PERIOD, FLAG_NON_ANNUALISED_EPS])
+        if diluted_eps is not None and diluted_eps < 0.0:
+            flags.extend([FLAG_NEGATIVE_DENOMINATOR, FLAG_NEGATIVE_EPS])
+        return CalcResult(
+            metric="implied_pe_diluted_eps",
+            formula=formula,
+            inputs=inputs,
+            unit="x",
+            basis="RHP Diluted EPS (Guarded Stub)",
+            period=label,
+            unrounded_value=None,
+            flags=sorted(set(flags)),
+        )
+    if diluted_eps is None:
+        return CalcResult(
+            metric="implied_pe_diluted_eps",
+            formula=formula,
+            inputs=inputs,
+            unit="x",
+            basis="RHP Diluted EPS",
+            period=label,
+            unrounded_value=None,
+            flags=[FLAG_MISSING_INPUT],
+        )
+    eps = float(diluted_eps)
+    if eps == 0.0:
+        return CalcResult(
+            metric="implied_pe_diluted_eps",
+            formula=formula,
+            inputs=inputs,
+            unit="x",
+            basis="RHP Diluted EPS",
+            period=label,
+            unrounded_value=None,
+            flags=[FLAG_DIV_BY_ZERO],
+        )
+    if eps < 0.0 or price <= 0.0:
+        return CalcResult(
+            metric="implied_pe_diluted_eps",
+            formula=formula,
+            inputs=inputs,
+            unit="x",
+            basis="RHP Diluted EPS",
+            period=label,
+            unrounded_value=None,
+            flags=sorted(set([FLAG_NEGATIVE_DENOMINATOR] + ([FLAG_NEGATIVE_EPS] if eps < 0.0 else []))),
+        )
+    return CalcResult(
+        metric="implied_pe_diluted_eps",
+        formula=formula,
+        inputs=inputs,
+        unit="x",
+        basis="RHP Diluted EPS",
+        period=label,
+        unrounded_value=float(price) / eps,
+        flags=[],
+    )
+
+
+def implied_ofs_gross_cr(ofs_shares: Optional[float], price: float, label: str = "IPO") -> CalcResult:
+    formula = "(ofs_shares * price_per_share) / 10000000"
+    inputs: dict[str, float] = {"price_per_share": float(price)}
+    if ofs_shares is not None:
+        inputs["ofs_shares"] = float(ofs_shares)
+    if ofs_shares is None:
+        return CalcResult(metric="ofs_gross_cr", formula=formula, inputs=inputs, unit="INR_cr",
+                          basis="Gross Multiplication", period=label, unrounded_value=None, flags=[FLAG_MISSING_INPUT])
+    val = (float(ofs_shares) * float(price)) / 10_000_000.0
+    return CalcResult(metric="ofs_gross_cr", formula=formula, inputs=inputs, unit="INR_cr",
+                      basis="Gross Multiplication", period=label, unrounded_value=val, flags=[])
+
+
+def implied_ofs_net_cr(
+    ofs_shares: Optional[float],
+    price: float,
+    discount_per_share: float = 0.0,
+    discounted_shares: float = 0.0,
+    label: str = "IPO",
+) -> CalcResult:
+    formula = "((ofs_shares * price_per_share) - (employee_reserved_shares * employee_discount_per_share)) / 10000000"
+    inputs: dict[str, float] = {
+        "price_per_share": float(price),
+        "employee_discount_per_share": float(discount_per_share),
+        "employee_reserved_shares": float(discounted_shares),
+    }
+    if ofs_shares is not None:
+        inputs["ofs_shares"] = float(ofs_shares)
+    if ofs_shares is None:
+        return CalcResult(metric="ofs_net_cr", formula=formula, inputs=inputs, unit="INR_cr",
+                          basis="Net of Employee Discount", period=label, unrounded_value=None, flags=[FLAG_MISSING_INPUT])
+    gross_inr = float(ofs_shares) * float(price)
+    disc_inr = float(discounted_shares) * float(discount_per_share)
+    return CalcResult(
+        metric="ofs_net_cr",
+        formula=formula,
+        inputs=inputs,
+        unit="INR_cr",
+        basis="Net of Employee Discount",
+        period=label,
+        unrounded_value=(gross_inr - disc_inr) / 10_000_000.0,
+        flags=[],
+    )
 
 
 def implied_pb(market_cap_mn: Optional[float], net_worth_mn: Optional[float], label: str = "IPO") -> CalcResult:
@@ -265,10 +434,28 @@ def _resolve_net_worth(inputs: ValuationInputs) -> Optional[float]:
 def _evaluate_price_point(inputs: ValuationInputs, price: float, label: str) -> PricePointValuation:
     shares = _resolve_shares(inputs, price)
     nw = _resolve_net_worth(inputs)
+    is_stub = inputs.is_stub_period or inputs.period_months != 12
     mc_mn = implied_market_cap(price, shares, label=label)
     mc_cr = implied_market_cap_cr(mc_mn, label=label)
     ev_mn = implied_enterprise_value(mc_mn.unrounded_value, inputs.total_debt_mn, inputs.cash_mn, label=label)
-    pe = implied_pe(mc_mn.unrounded_value, inputs.pat_mn, label=label)
+    pe = implied_pe(mc_mn.unrounded_value, inputs.pat_mn, label=label, is_stub=is_stub)
+    pe_eps = (
+        implied_pe_from_eps(price, inputs.diluted_eps, label=label, is_stub=is_stub)
+        if inputs.diluted_eps is not None or is_stub
+        else None
+    )
+    ofs_gross = (
+        implied_ofs_gross_cr(inputs.ofs_shares, price, label=label)
+        if inputs.ofs_shares is not None
+        else None
+    )
+    ofs_net = (
+        implied_ofs_net_cr(
+            inputs.ofs_shares, price, inputs.employee_discount_per_share, inputs.employee_reserved_shares, label=label
+        )
+        if inputs.ofs_shares is not None and inputs.employee_discount_per_share > 0
+        else None
+    )
     pb = implied_pb(mc_mn.unrounded_value, nw, label=label)
     ev_eb = implied_ev_ebitda(ev_mn.unrounded_value, inputs.ebitda_mn, label=label)
     return PricePointValuation(
@@ -279,6 +466,9 @@ def _evaluate_price_point(inputs: ValuationInputs, price: float, label: str) -> 
         market_cap_cr=mc_cr,
         enterprise_value_mn=ev_mn,
         pe=pe,
+        pe_diluted_eps=pe_eps,
+        ofs_gross_cr=ofs_gross,
+        ofs_net_cr=ofs_net,
         pb=pb,
         ev_ebitda=ev_eb,
     )
@@ -471,13 +661,74 @@ def analyze_valuation(inputs: ValuationInputs) -> ValuationReport:
     }
     sens = sensitivity_scenarios(inputs, base_multiples, cap_shares, scenarios=inputs.scenarios)
 
+    discrepancies: list[dict[str, Any]] = []
+    # 1. OFS advertised net-of-discount vs gross multiplication
+    for tag, pp, adv in (("FLOOR", floor_val, inputs.advertised_ofs_cr_floor), ("CAP", cap_val, inputs.advertised_ofs_cr_cap)):
+        if pp.ofs_gross_cr and pp.ofs_gross_cr.unrounded_value is not None:
+            gross_r = pp.ofs_gross_cr.rounded(2)
+            net_r = pp.ofs_net_cr.rounded(2) if pp.ofs_net_cr else None
+            ref_val = adv if adv is not None else net_r
+            if ref_val is not None and gross_r is not None and abs(gross_r - ref_val) > 1e-4:
+                discrepancies.append({
+                    "kind": "OFS_SIZE_BASIS",
+                    "price_point": tag,
+                    "advertised_ofs_cr": ref_val,
+                    "gross_multiplication_cr": gross_r,
+                    "gross_unrounded_cr": pp.ofs_gross_cr.unrounded_value,
+                    "employee_discount_cr": (inputs.employee_reserved_shares * inputs.employee_discount_per_share) / 10_000_000.0,
+                    "detail": (
+                        f"At {tag} (INR {pp.price_per_share:.2f}): Advertised OFS is INR {ref_val:.2f} Cr "
+                        f"(net of employee discount) vs gross {int(inputs.ofs_shares or 0):,} x INR {pp.price_per_share:.0f} "
+                        f"= INR {gross_r:.2f} Cr."
+                    ),
+                })
+
+    # 2. P/E on RHP Diluted EPS vs Market Cap / PAT (or Reference IC Note P/E)
+    for tag, pp, ref_pe in (("FLOOR", floor_val, inputs.reference_pe_floor), ("CAP", cap_val, inputs.reference_pe_cap)):
+        if pp.pe_diluted_eps and pp.pe_diluted_eps.unrounded_value is not None:
+            rhp_pe_r = pp.pe_diluted_eps.rounded(2)
+            pat_pe_r = pp.pe.rounded(2)
+            cmp_val = ref_pe if ref_pe is not None else pat_pe_r
+            if cmp_val is not None and rhp_pe_r is not None and abs(rhp_pe_r - cmp_val) > 1e-4:
+                discrepancies.append({
+                    "kind": "PE_EPS_BASIS",
+                    "price_point": tag,
+                    "rhp_diluted_eps_pe": rhp_pe_r,
+                    "rhp_diluted_eps_pe_unrounded": pp.pe_diluted_eps.unrounded_value,
+                    "unrounded_pat_share_pe": cmp_val,
+                    "detail": (
+                        f"At {tag} (INR {pp.price_per_share:.2f}): RHP/Price Band Ad P/E on Diluted EPS "
+                        f"is {rhp_pe_r:.2f}x vs Reference/Unrounded PAT-per-share basis {cmp_val:.2f}x."
+                    ),
+                })
+
+    # 3. Peer Mean vs Median summary
+    all_peers = peer_summary(inputs.peers, group=None)
+    if all_peers["pe"]["mean"].unrounded_value is not None and all_peers["pe"]["median"].unrounded_value is not None:
+        mean_pe = all_peers["pe"]["mean"].rounded(2)
+        med_pe = all_peers["pe"]["median"].rounded(2)
+        if mean_pe != med_pe:
+            discrepancies.append({
+                "kind": "PEER_MEAN_VS_MEDIAN",
+                "peer_mean_pe": mean_pe,
+                "peer_mean_pe_unrounded": all_peers["pe"]["mean"].unrounded_value,
+                "peer_median_pe": med_pe,
+                "detail": f"Industry Peer Average P/E is {mean_pe:.2f}x vs Peer Median P/E {med_pe:.2f}x.",
+            })
+
     lineage: list[CalcResult] = []
     flags: set[str] = set()
     if inputs.price_floor > inputs.price_cap:
         flags.add(FLAG_INVALID_PRICE_BAND)
+    if discrepancies:
+        flags.add(FLAG_BASIS_DISCREPANCY)
 
     for pp in (floor_val, cap_val):
-        for c in (pp.market_cap_mn, pp.market_cap_cr, pp.enterprise_value_mn, pp.pe, pp.pb, pp.ev_ebitda):
+        pp_items = [pp.market_cap_mn, pp.market_cap_cr, pp.enterprise_value_mn, pp.pe, pp.pb, pp.ev_ebitda]
+        for opt in (pp.pe_diluted_eps, pp.ofs_gross_cr, pp.ofs_net_cr):
+            if opt is not None:
+                pp_items.append(opt)
+        for c in pp_items:
             lineage.append(c)
             flags.update(c.flags)
     for grp_stats in (narrow_stats, broad_stats):
@@ -503,4 +754,5 @@ def analyze_valuation(inputs: ValuationInputs) -> ValuationReport:
         sensitivity=sens,
         all_flags=sorted(flags),
         lineage=lineage,
+        discrepancies=discrepancies,
     )

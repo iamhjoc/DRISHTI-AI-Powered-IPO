@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, Session
 from ..core import config
 from .models import Base
@@ -17,6 +17,13 @@ def make_engine(url: str | None = None):
 
 def init_db(engine) -> None:
     Base.metadata.create_all(engine)
+    # Safe additive column migration for existing SQLite databases.
+    insp = inspect(engine)
+    if "document_artifacts" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("document_artifacts")}
+        if "document_type" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE document_artifacts ADD COLUMN document_type VARCHAR(60)"))
 
 
 def make_session_factory(engine):

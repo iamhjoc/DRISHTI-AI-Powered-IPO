@@ -180,7 +180,7 @@ def _build_extracted_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
     row += 1
     row = _write_table_header(
         ws, row,
-        ["Field", "Period", "Value", "Unit", "Provenance", "Source Tier", "Source File", "Page", "Section", "Confidence", "Raw Excerpt"],
+        ["Field Name", "Period", "Value", "Unit", "Provenance", "Validation Status", "Source Tier", "Source File", "Page / Section", "Confidence", "Raw Excerpt"],
     )
     fact_start = row
     for f in bundle.facts:
@@ -189,9 +189,10 @@ def _build_extracted_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         if isinstance(val, (dict, list)):
             val = json.dumps(val)
         vals = [
-            f["field"], f["period"] or "N/A", val, f["unit"] or "N/A", prov,
-            f["source_tier"], f["source_file"], f["page_number"] or "N/A",
-            f["section_id"] or "N/A", round(f["confidence"], 3), f["raw_excerpt"],
+            f.get("field_name", f["field"]), f["period"] or "N/A", val, f["unit"] or "N/A", prov,
+            f.get("validation_status", "UNVALIDATED"), f["source_tier"], f["source_file"],
+            f.get("page_or_section") or (f"p.{f['page_number']}" if f.get("page_number") else (f.get("section_id") or "N/A")),
+            round(f["confidence"], 3), f["raw_excerpt"],
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws.cell(row, ci, v)
@@ -200,7 +201,7 @@ def _build_extracted_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         row += 1
 
     for mf in bundle.missing_fields:
-        vals = [mf, "N/A", "N/A", "N/A", "MISSING_FIELD", "N/A", "Not in ingested docs", "N/A", "N/A", 0.0, "Flagged in Exception Register — not fabricated"]
+        vals = [mf, "N/A", "N/A", "N/A", "MISSING_FIELD", "MISSING", "N/A", "Not in ingested docs", "N/A", 0.0, "Flagged in Exception Register — not fabricated"]
         for ci, v in enumerate(vals, start=1):
             c = ws.cell(row, ci, v)
             _style_cell(c, font=FONT_WARN if ci in (1, 3, 5) else FONT_BODY, fill=PROVENANCE_FILLS["MISSING_FIELD"] if ci in (3, 5) else None)
@@ -236,14 +237,20 @@ def _build_financial_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
 
     input_rows_spec = [
         ("months", "Period Duration", "Months", "0", lambda p: p.months),
-        ("revenue", "Revenue from Operations", "INR mn", "#,##0.00", lambda p: p.revenue),
-        ("ebitda", "EBITDA", "INR mn", "#,##0.00", lambda p: p.ebitda),
-        ("ebit", "EBIT", "INR mn", "#,##0.00", lambda p: p.ebit),
-        ("pat", "Profit After Tax (PAT)", "INR mn", "#,##0.00", lambda p: p.pat),
-        ("ocf", "Operating Cash Flow (OCF)", "INR mn", "#,##0.00", lambda p: p.operating_cash_flow),
-        ("debt", "Total Debt", "INR mn", "#,##0.00", lambda p: p.total_debt),
-        ("cash", "Cash & Equivalents", "INR mn", "#,##0.00", lambda p: p.cash_and_equivalents),
-        ("equity", "Shareholders Equity", "INR mn", "#,##0.00", lambda p: p.shareholders_equity),
+        ("days", "Calendar Days in Period", "Days", "0", lambda p: p.days_in_period if p.days_in_period is not None else round(365.0 * p.months / 12.0)),
+        ("annualised", "Annualised Flag", "Flag", None, lambda p: "NO (NON-ANNUALISED STUB)" if (p.months != 12 or p.is_annualised is False) else "YES"),
+        ("revenue", "Revenue from Operations", "INR Million", "#,##0.00", lambda p: p.revenue),
+        ("other_income", "Other Income", "INR Million", "#,##0.00", lambda p: p.other_income),
+        ("total_income", "Total Income", "INR Million", "#,##0.00", lambda p: p.total_income if p.total_income is not None else ((p.revenue + p.other_income) if (p.revenue is not None and p.other_income is not None) else None)),
+        ("ebitda", "EBITDA", "INR Million", "#,##0.00", lambda p: p.ebitda),
+        ("ebit", "EBIT", "INR Million", "#,##0.00", lambda p: p.ebit),
+        ("pat", "Profit After Tax (PAT)", "INR Million", "#,##0.00", lambda p: p.pat),
+        ("ocf", "Operating Cash Flow (OCF)", "INR Million", "#,##0.00", lambda p: p.operating_cash_flow),
+        ("debt", "Total Debt", "INR Million", "#,##0.00", lambda p: p.total_debt),
+        ("cash", "Cash & Equivalents", "INR Million", "#,##0.00", lambda p: p.cash_and_equivalents),
+        ("equity", "Closing Shareholders Equity (Net Worth)", "INR Million", "#,##0.00", lambda p: p.shareholders_equity),
+        ("avg_equity", "Average Net Worth", "INR Million", "#,##0.00", lambda p: p.average_shareholders_equity),
+        ("diluted_eps", "Diluted EPS (FV Rs 2)", "INR", "0.00", lambda p: p.diluted_eps),
     ]
 
     row_map: dict[str, int] = {}
@@ -257,30 +264,38 @@ def _build_financial_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         for idx, p in enumerate(periods):
             col = 4 + idx
             val = getter(p)
-            cell = ws.cell(row, col, _num_or_na(val))
-            c_prov = prov if val is not None else "MISSING_FIELD"
-            _style_cell(cell, fill=PROVENANCE_FILLS[c_prov], num_format=fmt if val is not None else None, align="right")
+            if isinstance(val, str):
+                cell = ws.cell(row, col, val)
+                _style_cell(cell, fill=PROVENANCE_FILLS["MANUAL_REVIEW"] if "NO (" in val else PROVENANCE_FILLS[prov], align="center")
+            else:
+                cell = ws.cell(row, col, _num_or_na(val))
+                c_prov = prov if val is not None else "MISSING_FIELD"
+                _style_cell(cell, fill=PROVENANCE_FILLS[c_prov], num_format=fmt if val is not None else None, align="right")
         row += 1
 
-    last_col_letter = get_column_letter(3 + len(periods))
-    first_col_letter = get_column_letter(4)
-    refs["latest_period"] = periods[-1].period
-    refs["latest_revenue"] = f"'Financial_Analysis'!{last_col_letter}{row_map['revenue']}"
-    refs["latest_pat"] = f"'Financial_Analysis'!{last_col_letter}{row_map['pat']}"
-    refs["latest_ebitda"] = f"'Financial_Analysis'!{last_col_letter}{row_map['ebitda']}"
+    full_yr_indices = [i for i, p in enumerate(periods) if p.months == 12 and p.is_annualised is not False]
+    latest_fy_idx = full_yr_indices[-1] if full_yr_indices else (len(periods) - 1)
+    latest_col_letter = get_column_letter(4 + latest_fy_idx)
+    refs["latest_period"] = periods[latest_fy_idx].period
+    refs["latest_revenue"] = f"'Financial_Analysis'!{latest_col_letter}{row_map['revenue']}"
+    refs["latest_pat"] = f"'Financial_Analysis'!{latest_col_letter}{row_map['pat']}"
+    refs["latest_ebitda"] = f"'Financial_Analysis'!{latest_col_letter}{row_map['ebitda']}"
 
     # Derived rows with live Excel formulas
-    ws.cell(row, 1, "Calculated Financial Ratios & Margins (Live Formulas)").font = FONT_SUBTITLE
+    ws.cell(row, 1, "Calculated Financial Ratios, Dual Bases & Stub Guards (Live Unrounded Formulas)").font = FONT_SUBTITLE
     ws.cell(row, 1).fill = SECTION_FILL
     row += 1
 
+    m_r = row_map["months"]
     rev_r = row_map["revenue"]
+    tot_inc_r = row_map["total_income"]
     ebitda_r = row_map["ebitda"]
     pat_r = row_map["pat"]
     ocf_r = row_map["ocf"]
     debt_r = row_map["debt"]
     cash_r = row_map["cash"]
     eq_r = row_map["equity"]
+    avg_eq_r = row_map["avg_equity"]
 
     def _add_formula_row(label: str, unit: str, fmt: str, formula_fn, ref_key: str | None = None):
         nonlocal row
@@ -295,30 +310,42 @@ def _build_financial_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
             c = ws.cell(row, col, expr)
             _style_cell(c, font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format=fmt, align="right")
         if ref_key:
-            refs[ref_key] = f"'Financial_Analysis'!{last_col_letter}{row}"
+            refs[ref_key] = f"'Financial_Analysis'!{latest_col_letter}{row}"
         row += 1
 
     _add_formula_row(
-        "Revenue YoY Growth (%)", "%", "0.00",
-        lambda idx, cl, pl: "N/A" if idx == 0 else f'=IF(OR({pl}{rev_r}="N/A",{cl}{rev_r}="N/A",{pl}{rev_r}=0),"N/A",({cl}{rev_r}-{pl}{rev_r})/{pl}{rev_r}*100)',
+        "PAT (INR Cr — Unrounded /10)", "INR Cr", "#,##0.00",
+        lambda idx, cl, pl: f'=IF({cl}{pat_r}="N/A","N/A",{cl}{pat_r}/10)',
+    )
+    _add_formula_row(
+        "Revenue YoY Growth (%) [Full-Year Only]", "%", "0.00",
+        lambda idx, cl, pl: "N/A" if idx == 0 else f'=IF(OR({pl}{m_r}<>{cl}{m_r},{pl}{rev_r}="N/A",{cl}{rev_r}="N/A",{pl}{rev_r}<=0),"N/A (Non-Comparable)",({cl}{rev_r}-{pl}{rev_r})/{pl}{rev_r}*100)',
         ref_key="latest_rev_growth",
     )
     _add_formula_row(
         "EBITDA Margin (%)", "%", "0.00",
-        lambda idx, cl, pl: f'=IF(OR({cl}{rev_r}="N/A",{cl}{ebitda_r}="N/A",{cl}{rev_r}=0),"N/A",{cl}{ebitda_r}/{cl}{rev_r}*100)',
+        lambda idx, cl, pl: f'=IF(OR({cl}{rev_r}="N/A",{cl}{ebitda_r}="N/A",{cl}{rev_r}<=0),"N/A",{cl}{ebitda_r}/{cl}{rev_r}*100)',
         ref_key="latest_ebitda_margin",
     )
     _add_formula_row(
-        "PAT Margin (%)", "%", "0.00",
-        lambda idx, cl, pl: f'=IF(OR({cl}{rev_r}="N/A",{cl}{pat_r}="N/A",{cl}{rev_r}=0),"N/A",{cl}{pat_r}/{cl}{rev_r}*100)',
+        "PAT Margin — Revenue from Operations Basis (%)", "%", "0.00",
+        lambda idx, cl, pl: f'=IF(OR({cl}{rev_r}="N/A",{cl}{pat_r}="N/A",{cl}{rev_r}<=0),"N/A",{cl}{pat_r}/{cl}{rev_r}*100)',
         ref_key="latest_pat_margin",
     )
     _add_formula_row(
-        "Return on Equity — ROE (%)", "%", "0.00",
+        "PAT Margin — Total Income Basis (%)", "%", "0.00",
+        lambda idx, cl, pl: f'=IF(OR({cl}{tot_inc_r}="N/A",{cl}{pat_r}="N/A",{cl}{tot_inc_r}<=0),"N/A",{cl}{pat_r}/{cl}{tot_inc_r}*100)',
+    )
+    _add_formula_row(
+        "ROE — Closing Net Worth Basis (%)", "%", "0.00",
         lambda idx, cl, pl: f'=IF(OR({cl}{pat_r}="N/A",{cl}{eq_r}="N/A",{cl}{eq_r}<=0),"N/A",{cl}{pat_r}/{cl}{eq_r}*100)',
     )
     _add_formula_row(
-        "Net Debt", "INR mn", "#,##0.00",
+        "RoNW — Average Net Worth Basis (%)", "%", "0.00",
+        lambda idx, cl, pl: f'=IF(OR({cl}{pat_r}="N/A",{cl}{avg_eq_r}="N/A",{cl}{avg_eq_r}<=0),"N/A",{cl}{pat_r}/{cl}{avg_eq_r}*100)',
+    )
+    _add_formula_row(
+        "Net Debt", "INR Million", "#,##0.00",
         lambda idx, cl, pl: f'=IF(OR({cl}{debt_r}="N/A",{cl}{cash_r}="N/A"),"N/A",{cl}{debt_r}-{cl}{cash_r})',
     )
     _add_formula_row(
@@ -327,30 +354,43 @@ def _build_financial_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
     )
     _add_formula_row(
         "OCF / PAT Conversion (%)", "%", "0.00",
-        lambda idx, cl, pl: f'=IF(OR({cl}{ocf_r}="N/A",{cl}{pat_r}="N/A",{cl}{pat_r}<=0),"N/A",{cl}{ocf_r}/{cl}{pat_r}*100)',
+        lambda idx, cl, pl: f'=IF(OR({cl}{ocf_r}="N/A",{cl}{pat_r}="N/A",{cl}{pat_r}<=0),"N/A (Negative/Zero PAT)",{cl}{ocf_r}/{cl}{pat_r}*100)',
     )
 
-    if len(periods) >= 2:
-        _style_cell(ws.cell(row, 1, f"Revenue CAGR ({periods[0].period} -> {periods[-1].period})"), font=FONT_BOLD)
+    if len(full_yr_indices) >= 2:
+        fy_first_l = get_column_letter(4 + full_yr_indices[0])
+        fy_last_l = get_column_letter(4 + full_yr_indices[-1])
+        fy_first_p = periods[full_yr_indices[0]].period
+        fy_last_p = periods[full_yr_indices[-1]].period
+        _style_cell(ws.cell(row, 1, f"Revenue CAGR ({fy_first_p} -> {fy_last_p}, Full Years Only)"), font=FONT_BOLD)
         _style_cell(ws.cell(row, 2, "%"), align="center")
         _style_cell(ws.cell(row, 3, "CALCULATED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["CALCULATED"], align="center")
-        n_years = len(periods) - 1
+        n_years = len(full_yr_indices) - 1
         cagr_formula = (
-            f'=IF(OR({first_col_letter}{rev_r}="N/A",{last_col_letter}{rev_r}="N/A",'
-            f'{first_col_letter}{rev_r}<=0),"N/A",(({last_col_letter}{rev_r}/{first_col_letter}{rev_r})^(1/{n_years})-1)*100)'
+            f'=IF(OR({fy_first_l}{rev_r}="N/A",{fy_last_l}{rev_r}="N/A",'
+            f'{fy_first_l}{rev_r}<=0),"N/A",(({fy_last_l}{rev_r}/{fy_first_l}{rev_r})^(1/{n_years})-1)*100)'
         )
         _style_cell(ws.cell(row, 4, cagr_formula), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
         refs["revenue_cagr"] = f"'Financial_Analysis'!D{row}"
         row += 2
 
-    # Engine Flags & Verified Financial Claims
+    # Engine Flags & Preserved Basis Discrepancies
     if bundle.financial_report:
-        ws.cell(row, 1, "Deterministic Engine Flags & Verified Financial Claims").font = FONT_SUBTITLE
+        ws.cell(row, 1, "Deterministic Engine Flags & Preserved Calculation Bases").font = FONT_SUBTITLE
         row += 1
         _style_cell(ws.cell(row, 1, "Engine Edge-Case Flags"), font=FONT_BOLD)
         flags_txt = ", ".join(bundle.financial_report.all_flags) if bundle.financial_report.all_flags else "None"
-        _style_cell(ws.cell(row, 2, flags_txt))
-        row += 2
+        _style_cell(ws.cell(row, 2, flags_txt), fill=PROVENANCE_FILLS["MANUAL_REVIEW"] if bundle.financial_report.all_flags else None)
+        row += 1
+        if bundle.financial_report.discrepancies:
+            row = _write_table_header(ws, row, ["Discrepancy Kind", "Period", "Preserved Basis / Figures", "Detail"])
+            for disc in bundle.financial_report.discrepancies:
+                _style_cell(ws.cell(row, 1, disc.get("kind", "")), font=FONT_BOLD)
+                _style_cell(ws.cell(row, 2, disc.get("period", "")), align="center")
+                _style_cell(ws.cell(row, 3, json.dumps({k: v for k, v in disc.items() if k not in ("kind", "period", "detail")})), align="left")
+                _style_cell(ws.cell(row, 4, disc.get("detail", "")))
+                row += 1
+        row += 1
 
     _autofit(ws)
     return refs
@@ -373,15 +413,21 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
     row = _write_table_header(ws, row, ["Metric", "Unit", "Provenance", "Floor Price", "Cap Price", "Formula / Notes"])
 
     # Input rows
+    pre_nw_v = vi.pre_issue_net_worth_mn if vi.pre_issue_net_worth_mn is not None else vi.net_worth_mn
+    pre_sh_v = vi.pre_issue_shares_mn if vi.pre_issue_shares_mn is not None else vi.post_issue_shares_mn
     val_inputs_rows = [
         ("price", "Issue Price per Share", "INR", "#,##0.00", vi.price_floor, vi.price_cap),
-        ("pre_shares", "Pre-Issue Equity Shares", "mn", "#,##0.00", vi.pre_issue_shares_mn, vi.pre_issue_shares_mn),
-        ("fresh", "Fresh Issue Size", "INR mn", "#,##0.00", vi.fresh_issue_size_mn, vi.fresh_issue_size_mn),
-        ("debt", "Total Debt", "INR mn", "#,##0.00", vi.total_debt_mn, vi.total_debt_mn),
-        ("cash", "Cash & Equivalents", "INR mn", "#,##0.00", vi.cash_mn, vi.cash_mn),
-        ("pat", f"PAT ({vi.financial_period})", "INR mn", "#,##0.00", vi.pat_mn, vi.pat_mn),
-        ("ebitda", f"EBITDA ({vi.financial_period})", "INR mn", "#,##0.00", vi.ebitda_mn, vi.ebitda_mn),
-        ("pre_nw", "Pre-Issue Net Worth", "INR mn", "#,##0.00", vi.pre_issue_net_worth_mn, vi.pre_issue_net_worth_mn),
+        ("pre_shares", "Pre-Issue Equity Shares (FV Rs 2)", "mn", "#,##0.0000", pre_sh_v, pre_sh_v),
+        ("fresh", "Fresh Issue Size (Zero for Pure OFS)", "INR Million", "#,##0.00", vi.fresh_issue_size_mn, vi.fresh_issue_size_mn),
+        ("ofs_shares", "Offer for Sale (OFS) Shares", "Shares", "#,##0", vi.ofs_shares, vi.ofs_shares),
+        ("emp_shares", "Employee Reservation Shares", "Shares", "#,##0", vi.employee_reserved_shares, vi.employee_reserved_shares),
+        ("emp_disc", "Employee Discount per Share", "INR", "#,##0.00", vi.employee_discount_per_share, vi.employee_discount_per_share),
+        ("debt", "Total Debt", "INR Million", "#,##0.00", vi.total_debt_mn, vi.total_debt_mn),
+        ("cash", "Cash & Equivalents", "INR Million", "#,##0.00", vi.cash_mn, vi.cash_mn),
+        ("pat", f"PAT ({vi.financial_period})", "INR Million", "#,##0.00", vi.pat_mn, vi.pat_mn),
+        ("ebitda", f"EBITDA ({vi.financial_period})", "INR Million", "#,##0.00", vi.ebitda_mn, vi.ebitda_mn),
+        ("pre_nw", "Pre-Issue Net Worth", "INR Million", "#,##0.00", pre_nw_v, pre_nw_v),
+        ("diluted_eps", f"Diluted EPS ({vi.financial_period})", "INR", "0.00", vi.diluted_eps, vi.diluted_eps),
     ]
     rmap: dict[str, int] = {}
     for key, label, unit, fmt, fv, cv in val_inputs_rows:
@@ -409,22 +455,23 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         row += 1
 
     pr, ps, fr = rmap["price"], rmap["pre_shares"], rmap["fresh"]
-    dr, cr, pat_r, eb_r, nw_r = rmap["debt"], rmap["cash"], rmap["pat"], rmap["ebitda"], rmap["pre_nw"]
+    ofs_sh_r, emp_sh_r, emp_d_r = rmap["ofs_shares"], rmap["emp_shares"], rmap["emp_disc"]
+    dr, cr, pat_r, eb_r, nw_r, eps_r = rmap["debt"], rmap["cash"], rmap["pat"], rmap["ebitda"], rmap["pre_nw"], rmap["diluted_eps"]
 
     _calc_val_row(
         "fresh_shares", "Fresh Issue Shares", "mn", "#,##0.000",
         lambda c: f'=IF(OR({c}{fr}="N/A",{c}{pr}="N/A",{c}{pr}<=0),"N/A",{c}{fr}/{c}{pr})',
-        "Fresh Issue Size / Price",
+        "Fresh Issue Size / Price (OFS NEVER added to share count)",
     )
     fs_r = rmap["fresh_shares"]
     _calc_val_row(
-        "post_shares", "Post-Issue Total Shares", "mn", "#,##0.000",
+        "post_shares", "Post-Issue Total Shares", "mn", "#,##0.0000",
         lambda c: f'=IF(OR({c}{ps}="N/A",{c}{fs_r}="N/A"),"N/A",{c}{ps}+{c}{fs_r})',
-        "Pre-Issue Shares + Fresh Shares",
+        "Pre-Issue Shares + Fresh Shares (5,72,82,100 shares for Tonbo)",
     )
     sh_r = rmap["post_shares"]
     _calc_val_row(
-        "mc_mn", "Implied Post-Issue Market Cap", "INR mn", "#,##0.00",
+        "mc_mn", "Implied Post-Issue Market Cap", "INR Million", "#,##0.00",
         lambda c: f'=IF(OR({c}{pr}="N/A",{c}{sh_r}="N/A"),"N/A",{c}{pr}*{c}{sh_r})',
         "Price * Post-Issue Shares",
     )
@@ -432,24 +479,46 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
     _calc_val_row(
         "mc_cr", "Implied Post-Issue Market Cap", "INR Cr", "#,##0.00",
         lambda c: f'=IF({c}{mc_mn_r}="N/A","N/A",{c}{mc_mn_r}/10)',
-        "Market Cap (INR mn) / 10",
+        "Market Cap (INR Million) / 10",
     )
     _calc_val_row(
-        "ev_mn", "Implied Enterprise Value (EV)", "INR mn", "#,##0.00",
+        "ofs_gross_cr", "OFS Gross Size (Shares x Price)", "INR Cr", "#,##0.00",
+        lambda c: f'=IF(OR({c}{ofs_sh_r}="N/A",{c}{pr}="N/A"),"N/A",({c}{ofs_sh_r}*{c}{pr})/10000000)',
+        "Gross OFS multiplication (Rs 809.57 Cr Floor / Rs 852.18 Cr Cap)",
+    )
+    ofs_gr_r = rmap["ofs_gross_cr"]
+    _calc_val_row(
+        "emp_disc_cr", "Employee Reservation Discount", "INR Cr", "#,##0.000",
+        lambda c: f'=IF(OR({c}{emp_sh_r}="N/A",{c}{emp_d_r}="N/A"),0,({c}{emp_sh_r}*{c}{emp_d_r})/10000000)',
+        "Employee Reserved Shares x Discount per Share (Rs 0.091 Cr)",
+    )
+    emp_dc_r = rmap["emp_disc_cr"]
+    _calc_val_row(
+        "ofs_net_cr", "OFS Net of Employee Discount (Advertised)", "INR Cr", "#,##0.00",
+        lambda c: f'=IF({c}{ofs_gr_r}="N/A","N/A",{c}{ofs_gr_r}-{c}{emp_dc_r})',
+        "Advertised OFS (Rs 809.48 Cr Floor / Rs 852.09 Cr Cap)",
+    )
+    _calc_val_row(
+        "ev_mn", "Implied Enterprise Value (EV)", "INR Million", "#,##0.00",
         lambda c: f'=IF(OR({c}{mc_mn_r}="N/A",{c}{dr}="N/A",{c}{cr}="N/A"),"N/A",{c}{mc_mn_r}+{c}{dr}-{c}{cr})',
         "Market Cap + Debt - Cash",
     )
     ev_r = rmap["ev_mn"]
     _calc_val_row(
-        "post_nw", "Post-Issue Net Worth", "INR mn", "#,##0.00",
+        "post_nw", "Post-Issue Net Worth", "INR Million", "#,##0.00",
         lambda c: f'=IF(OR({c}{nw_r}="N/A",{c}{fr}="N/A"),"N/A",{c}{nw_r}+{c}{fr})',
-        "Pre-Issue Net Worth + Fresh Issue",
+        "Pre-Issue Net Worth + Fresh Issue (OFS excluded)",
     )
     pnw_r = rmap["post_nw"]
     _calc_val_row(
-        "pe", "Implied P/E Multiple", "x", "0.00",
-        lambda c: f'=IF(OR({c}{mc_mn_r}="N/A",{c}{pat_r}="N/A",{c}{pat_r}<=0),"N/A",{c}{mc_mn_r}/{c}{pat_r})',
-        "Market Cap / PAT",
+        "pe", "Implied P/E Multiple (PAT-per-share / Ref Basis)", "x", "0.00",
+        lambda c: f'=IF(OR({c}{mc_mn_r}="N/A",{c}{pat_r}="N/A",{c}{pat_r}<=0),"N/A (Negative/Zero PAT Guard)",{c}{mc_mn_r}/{c}{pat_r})',
+        "Market Cap / PAT (74.87x Floor / 78.81x Cap on FY26)",
+    )
+    _calc_val_row(
+        "pe_diluted", "RHP Diluted EPS P/E Multiple (FY26)", "x", "0.00",
+        lambda c: f'=IF(OR({c}{pr}="N/A",{c}{eps_r}="N/A",{c}{eps_r}<=0),"N/A (Negative/Zero EPS Guard)",{c}{pr}/{c}{eps_r})',
+        "Price / RHP Diluted EPS (74.89x Floor / 78.83x Cap on EPS Rs 8.88)",
     )
     _calc_val_row(
         "pb", "Implied P/B Multiple", "x", "0.00",
@@ -462,25 +531,65 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         "EV / EBITDA",
     )
 
+    # Stub Negative-EPS / Negative-PAT P/E Guard + NAV
+    stub_ps = [p for p in bundle.financial_periods if p.months != 12 or p.is_annualised is False]
+    for sp in stub_ps:
+        _style_cell(ws.cell(row, 1, f"Guarded Stub P/E ({sp.period}, 91d Non-Annualised)"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, "x"), align="center")
+        _style_cell(ws.cell(row, 3, "MANUAL_REVIEW"), font=FONT_BOLD, fill=PROVENANCE_FILLS["MANUAL_REVIEW"], align="center")
+        stub_eps_val = sp.diluted_eps if sp.diluted_eps is not None else -1.0
+        for col in (4, 5):
+            c = ws.cell(row, col, f'=IF({stub_eps_val}<=0,"N/A (Negative/Stub Guard — Never Positive P/E)","N/A")')
+            _style_cell(c, font=FONT_WARN, fill=PROVENANCE_FILLS["MANUAL_REVIEW"], align="center")
+        _style_cell(ws.cell(row, 6, f"Strict Guard: Q1 FY27 EPS Rs {sp.diluted_eps} / PAT Rs {sp.pat}M — positive P/E forbidden"))
+        row += 1
+
+    if bundle.nav_per_share:
+        for nav_p, nav_v in bundle.nav_per_share.items():
+            if nav_v is not None:
+                _style_cell(ws.cell(row, 1, f"Net Asset Value (NAV) per Share ({nav_p})"), font=FONT_BOLD)
+                _style_cell(ws.cell(row, 2, "INR"), align="center")
+                _style_cell(ws.cell(row, 3, "EXTRACTED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["EXTRACTED"], align="center")
+                _style_cell(ws.cell(row, 4, nav_v), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="0.00", align="right")
+                _style_cell(ws.cell(row, 5, nav_v), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="0.00", align="right")
+                _style_cell(ws.cell(row, 6, "RHP Basis for Offer Price"))
+                row += 1
+
     refs["cap_mc_cr"] = f"'Valuation_Peers'!E{rmap['mc_cr']}"
     refs["cap_pe"] = f"'Valuation_Peers'!E{rmap['pe']}"
+    refs["cap_pe_diluted"] = f"'Valuation_Peers'!E{rmap['pe_diluted']}"
     refs["cap_ev_ebitda"] = f"'Valuation_Peers'!E{rmap['ev_ebitda']}"
 
     row += 1
 
     # Peer Comparison Table with live AVERAGE / MEDIAN formulas
-    ws.cell(row, 1, "Peer Comparison Multiples (Live AVERAGE & MEDIAN Formulas)").font = FONT_SUBTITLE
+    ws.cell(row, 1, "Peer Comparison Multiples & RoNW (RHP p. 141 — Live AVERAGE & MEDIAN Formulas)").font = FONT_SUBTITLE
     row += 1
     if vi.peers:
-        row = _write_table_header(ws, row, ["Peer Company", "Peer Group", "Provenance", "P/E (x)", "P/B (x)", "EV/EBITDA (x)"])
+        row = _write_table_header(
+            ws, row,
+            ["Peer Company", "Peer Group", "Provenance", "P/E (x)", "Diluted EPS (INR)", "RoNW (%)", "NAV (INR)", "P/B (x)", "EV/EBITDA (x)"],
+        )
         narrow_rows: list[int] = []
         broad_rows: list[int] = []
         for peer in sorted(vi.peers, key=lambda x: (x.peer_group != "narrow", x.name)):
             _style_cell(ws.cell(row, 1, peer.name), font=FONT_BOLD)
             _style_cell(ws.cell(row, 2, peer.peer_group), align="center")
             _style_cell(ws.cell(row, 3, "EXTRACTED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["EXTRACTED"], align="center")
-            for ci, v in ((4, peer.pe), (5, peer.pb), (6, peer.ev_ebitda)):
-                _style_cell(ws.cell(row, ci, _num_or_na(v)), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="0.00", align="right")
+            for ci, v, fmt_p in (
+                (4, peer.pe, "0.00"),
+                (5, peer.eps_diluted, "0.00"),
+                (6, peer.ronw_pct, "0.00"),
+                (7, peer.nav_per_share, "0.00"),
+                (8, peer.pb, "0.00"),
+                (9, peer.ev_ebitda, "0.00"),
+            ):
+                _style_cell(
+                    ws.cell(row, ci, _num_or_na(v)),
+                    fill=PROVENANCE_FILLS["EXTRACTED" if v is not None else "MISSING_FIELD"],
+                    num_format=fmt_p if v is not None else None,
+                    align="right",
+                )
             if peer.peer_group == "narrow":
                 narrow_rows.append(row)
             else:
@@ -488,18 +597,22 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
             row += 1
 
         narrow_med_pe_cell = None
+        narrow_med_ev_cell = None
         if narrow_rows:
             r1, r2 = min(narrow_rows), max(narrow_rows)
             for stat_name, fn in (("Narrow Peer Mean", "AVERAGE"), ("Narrow Peer Median", "MEDIAN")):
                 _style_cell(ws.cell(row, 1, stat_name), font=FONT_BOLD)
                 _style_cell(ws.cell(row, 2, "narrow"), align="center")
                 _style_cell(ws.cell(row, 3, "CALCULATED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["CALCULATED"], align="center")
-                for ci in (4, 5, 6):
+                for ci in (4, 5, 6, 7, 8, 9):
                     cl = get_column_letter(ci)
-                    _style_cell(ws.cell(row, ci, f"={fn}({cl}{r1}:{cl}{r2})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+                    _style_cell(
+                        ws.cell(row, ci, f'=IF(COUNT({cl}{r1}:{cl}{r2})=0,"N/A",{fn}({cl}{r1}:{cl}{r2}))'),
+                        font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right",
+                    )
                 if fn == "MEDIAN":
                     narrow_med_pe_cell = f"D{row}"
-                    narrow_med_ev_cell = f"F{row}"
+                    narrow_med_ev_cell = f"I{row}"
                 row += 1
 
         if broad_rows:
@@ -508,9 +621,12 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
                 _style_cell(ws.cell(row, 1, stat_name), font=FONT_BOLD)
                 _style_cell(ws.cell(row, 2, "broad"), align="center")
                 _style_cell(ws.cell(row, 3, "CALCULATED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["CALCULATED"], align="center")
-                for ci in (4, 5, 6):
+                for ci in (4, 5, 6, 7, 8, 9):
                     cl = get_column_letter(ci)
-                    _style_cell(ws.cell(row, ci, f"={fn}({cl}{r1}:{cl}{r2})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+                    _style_cell(
+                        ws.cell(row, ci, f'=IF(COUNT({cl}{r1}:{cl}{r2})=0,"N/A",{fn}({cl}{r1}:{cl}{r2}))'),
+                        font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right",
+                    )
                 row += 1
 
         # Implied Fair Value & Bull/Base/Bear Sensitivity (live formulas)
@@ -544,68 +660,245 @@ def _build_valuation_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
             _style_cell(ws.cell(row, 1, "Base (Narrow EV/EBITDA)"), font=FONT_BOLD)
             _style_cell(ws.cell(row, 2, 1.0), num_format="0.00", align="right")
             _style_cell(ws.cell(row, 3, 1.0), num_format="0.00", align="right")
-            _style_cell(ws.cell(row, 4, f"={narrow_med_ev_cell}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+            _style_cell(ws.cell(row, 4, f'=IF({narrow_med_ev_cell}="N/A","N/A",{narrow_med_ev_cell})'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
             _style_cell(
-                ws.cell(row, 5, f'=IF(OR(E{eb_r}="N/A",E{sh_r}="N/A",E{sh_r}<=0),"N/A",((D{row}*E{eb_r})-E{dr}+E{cr})/E{sh_r})'),
+                ws.cell(row, 5, f'=IF(OR(D{row}="N/A",E{eb_r}="N/A",E{sh_r}="N/A",E{sh_r}<=0),"N/A",((D{row}*E{eb_r})-E{dr}+E{cr})/E{sh_r})'),
                 font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right",
             )
             _style_cell(
                 ws.cell(row, 6, f'=IF(OR(E{row}="N/A",E{pr}="N/A",E{pr}<=0),"N/A",(E{row}-E{pr})/E{pr}*100)'),
                 font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right",
             )
+            row += 2
     else:
         _style_cell(ws.cell(row, 1, "No peer multiples ingested (N/A — MISSING_FIELD)."), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"])
+        row += 2
+
+    # Tier 5 Time-Stamped Public Market Indicators (GMP & Subscription with Non-Reliance Caveat)
+    ms = bundle.market_snapshot
+    if ms:
+        ws.cell(row, 1, "Tier 5 Public Market Indicators (Contextual Only — Non-Reliance Caveat)").font = FONT_SUBTITLE
+        row += 1
+        row = _write_table_header(ws, row, ["Indicator", "Value", "Unit / Basis", "Source", "Retrieval Timestamp", "Non-Reliance Caveat"])
+        gmp_v = ms.get("gmp_inr")
+        _style_cell(ws.cell(row, 1, "Grey Market Premium (GMP)"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, gmp_v if gmp_v is not None else "N/A"), num_format="#,##0.00" if gmp_v is not None else None, align="right")
+        _style_cell(ws.cell(row, 3, "INR/share"), align="center")
+        _style_cell(ws.cell(row, 4, ms.get("source") or "N/A"))
+        _style_cell(ws.cell(row, 5, ms.get("retrieval_ts") or "MISSING_TS"))
+        _style_cell(ws.cell(row, 6, ms.get("non_reliance_caveat") or ""))
+        gmp_row = row
+        row += 1
+        _style_cell(ws.cell(row, 1, "GMP % over Cap Price"), font=FONT_BOLD)
+        _style_cell(
+            ws.cell(row, 2, f'=IF(OR(B{gmp_row}="N/A",E{pr}="N/A",E{pr}<=0),"N/A",B{gmp_row}/E{pr}*100)'),
+            font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right",
+        )
+        _style_cell(ws.cell(row, 3, "%"), align="center")
+        _style_cell(ws.cell(row, 4, ms.get("source") or "N/A"))
+        _style_cell(ws.cell(row, 5, ms.get("retrieval_ts") or "MISSING_TS"))
+        _style_cell(ws.cell(row, 6, ms.get("non_reliance_caveat") or ""))
+        row += 1
+        sub = ms.get("subscription")
+        _style_cell(ws.cell(row, 1, "Subscription Snapshot"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, json.dumps(sub) if sub else "N/A"))
+        _style_cell(ws.cell(row, 3, "x"), align="center")
+        _style_cell(ws.cell(row, 4, ms.get("source") or "N/A"))
+        _style_cell(ws.cell(row, 5, ms.get("retrieval_ts") or "MISSING_TS"))
+        _style_cell(ws.cell(row, 6, ms.get("non_reliance_caveat") or ""))
+        row += 2
+
+    if bundle.valuation_report and bundle.valuation_report.discrepancies:
+        ws.cell(row, 1, "Preserved Valuation Basis Discrepancies").font = FONT_SUBTITLE
+        row += 1
+        row = _write_table_header(ws, row, ["Discrepancy Kind", "Price Point", "Detail"])
+        for vd in bundle.valuation_report.discrepancies:
+            _style_cell(ws.cell(row, 1, vd.get("kind", "")), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, vd.get("price_point", "ALL")), align="center")
+            _style_cell(ws.cell(row, 3, vd.get("detail", "")))
+            row += 1
 
     _autofit(ws)
     return refs
 
 
-def _build_anchor_sheet(ws, bundle: CaseDeliverableBundle) -> None:
-    """Populate Anchor_Allocation with verified anchor facts/docs and missing-table notice."""
-    row = _banner(ws, "Anchor Investor Allocation Assessment", bundle, max_col=6)
-    timing, prov = bundle.anchor_info.get("timing", (None, "MISSING_FIELD"))
+_ANCHOR_CAT_MAP = {
+    "MUTUAL_FUND": "Mutual Fund",
+    "LIFE_INSURANCE": "Insurance",
+    "INSURANCE": "Insurance",
+    "FPI_FOREIGN": "FPI",
+    "FPI": "FPI",
+    "AIF": "AIF",
+    "OTHER": "Other",
+}
 
-    ws.cell(row, 1, "Anchor Filing Metadata").font = FONT_SUBTITLE
+
+def _build_anchor_sheet(ws, bundle: CaseDeliverableBundle) -> None:
+    """Populate Anchor_Allocation with all 43 rows, categories, Top 5/10 concentration & 25x expected allotment."""
+    row = _banner(ws, "Anchor Investor Allocation Assessment (All Rows & Live Formulas)", bundle, max_col=10)
+    timing, prov = bundle.anchor_info.get("timing", (None, "MISSING_FIELD"))
+    anc_summary = bundle.anchor_info.get("summary") or {}
+
+    ws.cell(row, 1, "Anchor Filing Metadata & QIB Share").font = FONT_SUBTITLE
     row += 1
     row = _write_table_header(ws, row, ["Attribute", "Value", "Provenance", "Source Document"])
-    _style_cell(ws.cell(row, 1, "Anchor Allocation Timing"), font=FONT_BOLD)
+    _style_cell(ws.cell(row, 1, "Anchor Allocation Date"), font=FONT_BOLD)
     _style_cell(ws.cell(row, 2, timing or "N/A"), fill=PROVENANCE_FILLS.get(prov))
     _style_cell(ws.cell(row, 3, prov), font=FONT_BOLD, fill=PROVENANCE_FILLS.get(prov), align="center")
     anc_docs = bundle.anchor_info.get("documents", [])
     _style_cell(ws.cell(row, 4, ", ".join(d["filename"] for d in anc_docs) if anc_docs else "N/A"))
-    row += 2
-
-    ws.cell(row, 1, "Investor-Wise Anchor Allocation Table").font = FONT_SUBTITLE
     row += 1
-    row = _write_table_header(ws, row, ["Investor Name", "Category", "Shares Allotted", "Amount (INR mn)", "% of Anchor Book", "Provenance"])
+
+    if anc_summary:
+        for attr, val_s in (
+            ("Anchor Share of QIB Portion (%)", f"{anc_summary.get('qib_anchor_share_pct', 60.0):.0f}%"),
+            ("Total Anchor Investors (Rows)", anc_summary.get("investor_count", 0)),
+            ("Domestic Mutual Funds", f"{anc_summary.get('domestic_mf_houses') or 'N/A'} MFs / {anc_summary.get('domestic_mf_schemes', 0)} schemes"),
+            ("Life Insurance Companies", f"{anc_summary.get('life_insurance_companies') or 'N/A'} insurers / {anc_summary.get('life_insurance_schemes', 0)} schemes"),
+        ):
+            _style_cell(ws.cell(row, 1, attr), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, val_s), fill=PROVENANCE_FILLS["EXTRACTED"])
+            _style_cell(ws.cell(row, 3, "EXTRACTED"), font=FONT_BOLD, fill=PROVENANCE_FILLS["EXTRACTED"], align="center")
+            _style_cell(ws.cell(row, 4, anc_summary.get("source_file", "Anchor Intimation Letter.pdf")))
+            row += 1
+    row += 1
+
+    ws.cell(row, 1, "Investor-Wise Anchor Allocation Table (Live Formulas)").font = FONT_SUBTITLE
+    row += 1
+    row = _write_table_header(
+        ws, row,
+        ["S. No.", "Anchor Investor Name", "Category", "Shares Allocated", "Price (INR)", "Allocation Value (INR)", "Allocation Value (INR Cr)", "% of Anchor Book", "Page", "Provenance"],
+    )
     allocs = bundle.anchor_info.get("allocations", [])
     if allocs:
         start_r = row
-        for a in allocs:
-            _style_cell(ws.cell(row, 1, a["investor"]), font=FONT_BOLD)
-            _style_cell(ws.cell(row, 2, a.get("category", "QIB")))
-            _style_cell(ws.cell(row, 3, a.get("shares", "N/A")), num_format="#,##0", align="right")
-            _style_cell(ws.cell(row, 4, a.get("amount_mn", "N/A")), num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 5, f"=IF(SUM($D${start_r}:$D${start_r + len(allocs) - 1})=0,0,D{row}/SUM($D${start_r}:$D${start_r + len(allocs) - 1})*100)"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
-            _style_cell(ws.cell(row, 6, "EXTRACTED"), fill=PROVENANCE_FILLS["EXTRACTED"], align="center")
+        tot_row = start_r + len(allocs)
+        for idx_a, a in enumerate(allocs, start=1):
+            sno = a.get("s_no", idx_a)
+            inv_name = a.get("investor_name") or a.get("investor") or "Unknown"
+            raw_cat = a.get("investor_category") or a.get("category") or "OTHER"
+            cat_label = _ANCHOR_CAT_MAP.get(raw_cat, raw_cat if raw_cat in ("Mutual Fund", "Insurance", "FPI", "AIF", "Other") else "Other")
+            shares = a.get("shares_allocated") if a.get("shares_allocated") is not None else a.get("shares")
+            price = a.get("allocation_price")
+            if price is None and a.get("amount_mn") is not None and shares:
+                price = (float(a["amount_mn"]) * 1_000_000.0) / float(shares)
+            elif price is None:
+                price = anc_summary.get("allocation_price_inr") or bundle.issue_params.get("price_band_cap", (None,))[0]
+
+            _style_cell(ws.cell(row, 1, sno), align="center")
+            _style_cell(ws.cell(row, 2, inv_name), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 3, cat_label), align="center")
+            _style_cell(ws.cell(row, 4, shares if shares is not None else "N/A"), num_format="#,##0" if shares is not None else None, align="right")
+            _style_cell(ws.cell(row, 5, price if price is not None else "N/A"), num_format="#,##0.00" if price is not None else None, align="right")
+            _style_cell(
+                ws.cell(row, 6, f'=IF(OR(D{row}="N/A",E{row}="N/A"),"N/A",D{row}*E{row})'),
+                font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right",
+            )
+            _style_cell(
+                ws.cell(row, 7, f'=IF(F{row}="N/A","N/A",F{row}/10000000)'),
+                font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right",
+            )
+            _style_cell(
+                ws.cell(row, 8, f"=IF($D${tot_row}=0,0,D{row}/$D${tot_row}*100)"),
+                font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right",
+            )
+            _style_cell(ws.cell(row, 9, a.get("page_number") or "N/A"), align="center")
+            _style_cell(ws.cell(row, 10, "EXTRACTED"), fill=PROVENANCE_FILLS["EXTRACTED"], align="center")
             row += 1
         end_r = row - 1
-        _style_cell(ws.cell(row, 1, "Total Anchor Book"), font=FONT_BOLD)
-        _style_cell(ws.cell(row, 3, f"=SUM(C{start_r}:C{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0", align="right")
-        _style_cell(ws.cell(row, 4, f"=SUM(D{start_r}:D{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
-        _style_cell(ws.cell(row, 5, f"=SUM(E{start_r}:E{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+        _style_cell(ws.cell(row, 2, "Total Anchor Book (60% of QIB)"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 4, f"=SUM(D{start_r}:D{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0", align="right")
+        _style_cell(ws.cell(row, 6, f"=SUM(F{start_r}:F{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        _style_cell(ws.cell(row, 7, f"=SUM(G{start_r}:G{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        _style_cell(ws.cell(row, 8, f"=SUM(H{start_r}:H{end_r})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+        row += 2
+
+        # Category Breakdown & Concentration Metrics (Live Formulas)
+        ws.cell(row, 1, "Anchor Category Breakdown & Concentration (Live SUMIF / LARGE Formulas)").font = FONT_SUBTITLE
+        row += 1
+        row = _write_table_header(ws, row, ["Category", "Investor Count", "Shares Allocated", "% of Anchor Book", "Value (INR Cr)", "Notes"])
+        for cat in ("Mutual Fund", "Insurance", "FPI", "AIF", "Other"):
+            _style_cell(ws.cell(row, 1, cat), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, f'=COUNTIF($C${start_r}:$C${end_r},A{row})'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0", align="right")
+            _style_cell(ws.cell(row, 3, f'=SUMIF($C${start_r}:$C${end_r},A{row},$D${start_r}:$D${end_r})'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0", align="right")
+            _style_cell(ws.cell(row, 4, f"=IF($D${tot_row}=0,0,C{row}/$D${tot_row}*100)"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+            _style_cell(ws.cell(row, 5, f'=SUMIF($C${start_r}:$C${end_r},A{row},$G${start_r}:$G${end_r})'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+            note_c = ""
+            if cat == "Mutual Fund" and anc_summary.get("domestic_mf_houses"):
+                note_c = f"{anc_summary['domestic_mf_houses']} MFs / {anc_summary['domestic_mf_schemes']} schemes"
+            elif cat == "Insurance" and anc_summary.get("life_insurance_companies"):
+                note_c = f"{anc_summary['life_insurance_companies']} insurers / {anc_summary['life_insurance_schemes']} schemes"
+            _style_cell(ws.cell(row, 6, note_c))
+            row += 1
+
+        top5_terms = "+".join(f"LARGE($D${start_r}:$D${end_r},{k})" for k in range(1, min(6, len(allocs) + 1)))
+        top10_terms = "+".join(f"LARGE($D${start_r}:$D${end_r},{k})" for k in range(1, min(11, len(allocs) + 1)))
+        for lbl, terms in (("Top 5 Anchor Concentration (%)", top5_terms), ("Top 10 Anchor Concentration (%)", top10_terms)):
+            _style_cell(ws.cell(row, 1, lbl), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 3, f"={terms}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0", align="right")
+            _style_cell(ws.cell(row, 4, f"=IF($D${tot_row}=0,0,C{row}/$D${tot_row}*100)"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+            row += 1
+        row += 1
+
+        # 25x Expected QIB Allotment Scenario (explicitly labeled EXPECTED)
+        exp = anc_summary.get("expected_25x_allotment") if isinstance(anc_summary, dict) else None
+        if isinstance(exp, dict) and exp:
+            ws.cell(row, 1, "EXPECTED QIB Allotment Scenario (25x Assumed Oversubscription — Labeled EXPECTED)").font = FONT_SUBTITLE
+            row += 1
+            row = _write_table_header(ws, row, ["Parameter", "Value", "Unit", "Provenance / Label"])
+            bid_r = row
+            _style_cell(ws.cell(row, 1, "Proposed QIB Bid Amount"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, exp.get("proposed_bid_cr", 595.0)), num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 3, "INR Cr"), align="center")
+            _style_cell(ws.cell(row, 4, "EXTRACTED / ASSUMPTION"))
+            row += 1
+            mult_r = row
+            _style_cell(ws.cell(row, 1, "Assumed QIB Oversubscription Multiple"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, exp.get("oversubscription_multiple", 25.0)), num_format="0.0", align="right")
+            _style_cell(ws.cell(row, 3, "x"), align="center")
+            _style_cell(ws.cell(row, 4, exp.get("label", "EXPECTED (25x QIB Oversubscription Scenario)")))
+            row += 1
+            exp_cr_r = row
+            _style_cell(ws.cell(row, 1, "Expected Bank Allotment (EXPECTED)"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, f"=B{bid_r}/B{mult_r}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 3, "INR Cr"), align="center")
+            _style_cell(ws.cell(row, 4, "EXPECTED — CALCULATED"))
+            row += 1
+            pr_r = row
+            _style_cell(ws.cell(row, 1, "Issue Cap Price"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, exp.get("issue_price_inr", 700.0)), num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 3, "INR/share"), align="center")
+            _style_cell(ws.cell(row, 4, "EXTRACTED"))
+            row += 1
+            exp_sh_r = row
+            _style_cell(ws.cell(row, 1, "Expected Shares Allotted (~3.40 lakh, EXPECTED)"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, f"=(B{exp_cr_r}*10000000)/B{pr_r}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0", align="right")
+            _style_cell(ws.cell(row, 3, "Shares"), align="center")
+            _style_cell(ws.cell(row, 4, "EXPECTED — CALCULATED"))
+            row += 1
+            post_sh_r = row
+            _style_cell(ws.cell(row, 1, "Post-Issue Total Equity Shares"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, exp.get("post_issue_total_shares", 57282100)), num_format="#,##0", align="right")
+            _style_cell(ws.cell(row, 3, "Shares"), align="center")
+            _style_cell(ws.cell(row, 4, "EXTRACTED"))
+            row += 1
+            _style_cell(ws.cell(row, 1, "Expected Post-Issue Bank Holding % (EXPECTED)"), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, f"=B{exp_sh_r}/B{post_sh_r}*100"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+            _style_cell(ws.cell(row, 3, "%"), align="center")
+            _style_cell(ws.cell(row, 4, "EXPECTED — CALCULATED (< 1% Mainboard limit)"))
+            row += 1
     else:
         _style_cell(ws.cell(row, 1, "N/A (Granular investor allocation schedule not yet published in fixture)"), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"])
-        _style_cell(ws.cell(row, 4, "N/A"), fill=PROVENANCE_FILLS["MISSING_FIELD"], align="right")
-        _style_cell(ws.cell(row, 5, "N/A"), fill=PROVENANCE_FILLS["MISSING_FIELD"], align="right")
-        _style_cell(ws.cell(row, 6, "MISSING_FIELD"), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"], align="center")
+        _style_cell(ws.cell(row, 6, "N/A"), fill=PROVENANCE_FILLS["MISSING_FIELD"], align="right")
+        _style_cell(ws.cell(row, 8, "N/A"), fill=PROVENANCE_FILLS["MISSING_FIELD"], align="right")
+        _style_cell(ws.cell(row, 10, "MISSING_FIELD"), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"], align="center")
 
     _autofit(ws)
 
 
 def _build_policy_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
-    """Populate Policy_Compliance_Limits with 7 rules, OCR MANUAL_REVIEW gate, and live exposure formulas."""
-    row = _banner(ws, "AU Bank Policy Compliance & Exposure Limits", bundle, max_col=11)
+    """Populate Policy_Compliance_Limits with Mainboard/SME rules, regulatory/internal/qualitative checks, stop-loss & routing."""
+    row = _banner(ws, "AU Bank Policy Compliance, Regulatory & Internal Limits", bundle, max_col=12)
     refs: dict[str, str] = {}
     pr = bundle.policy_report
 
@@ -615,38 +908,84 @@ def _build_policy_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
         _autofit(ws)
         return refs
 
-    ws.cell(row, 1, "7 Mandatory AU Bank DCM Policy Checks").font = FONT_SUBTITLE
+    _style_cell(ws.cell(row, 1, "Issue Mode"), font=FONT_BOLD)
+    _style_cell(ws.cell(row, 2, pr.issue_mode), font=FONT_BOLD, align="center")
+    _style_cell(ws.cell(row, 3, "Overall Status"), font=FONT_BOLD)
+    _style_cell(ws.cell(row, 4, f"{pr.overall_status.value} ({pr.overall_status_label})"), font=FONT_BOLD, fill=PROVENANCE_FILLS.get(pr.overall_status.value), align="center")
+    row += 2
+
+    ws.cell(row, 1, f"Mandatory & Qualitative AU Bank Policy Checks ({pr.issue_mode})").font = FONT_SUBTITLE
     row += 1
     row = _write_table_header(
         ws, row,
-        ["Rule #", "Rule ID", "Rule Title", "Clause Citation", "Threshold", "Observed", "OCR Gated", "Human Confirmed", "Status", "Provenance", "Rationale / Details"],
+        ["Rule #", "Rule ID", "Rule Title", "Clause Citation", "Threshold", "Observed", "OCR Gated", "Human Confirmed", "Status", "Status Label", "Provenance", "Rationale / Details"],
     )
     rule_start = row
-    for r in pr.rules:
+    all_rule_rows = [*pr.rules, *pr.qualitative_checks]
+    for r in all_rule_rows:
         st_val = r.status.value
         prov = "OVERRIDE" if r.human_confirmed else ("MANUAL_REVIEW" if st_val == PolicyResult.MANUAL_REVIEW.value else "EXTRACTED")
         vals = [
             r.rule_number, r.rule_id, r.title, r.clause_citation, r.threshold_display,
             r.observed_display, "YES" if r.ocr_gated else "NO",
-            "YES" if r.human_confirmed else "NO", st_val, prov, r.reason,
+            "YES" if r.human_confirmed else "NO", st_val, r.status_label or st_val, prov, r.reason,
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws.cell(row, ci, v)
-            fill = PROVENANCE_FILLS.get(st_val) if ci == 9 else (PROVENANCE_FILLS.get(prov) if ci == 10 else None)
-            font = FONT_WARN if (ci == 9 and st_val in ("FAIL", "MANUAL_REVIEW")) else (FONT_BOLD if ci in (2, 9, 10) else FONT_BODY)
-            _style_cell(c, font=font, fill=fill, align="center" if ci in (1, 7, 8, 9, 10) else "left")
+            fill = PROVENANCE_FILLS.get(st_val) if ci in (9, 10) else (PROVENANCE_FILLS.get(prov) if ci == 11 else None)
+            font = FONT_WARN if (ci in (9, 10) and st_val in ("FAIL", "MANUAL_REVIEW")) else (FONT_BOLD if ci in (2, 9, 10, 11) else FONT_BODY)
+            _style_cell(c, font=font, fill=fill, align="center" if ci in (1, 7, 8, 9, 10, 11) else "left")
         row += 1
     rule_end = row - 1
     row += 1
 
-    # Policy Gate Rollup using live COUNTIF + IF formulas
+    # Combined Regulatory, Internal & Exposure Limits Matrix (live formulas)
+    ws.cell(row, 1, "Regulatory, Internal & Exposure Limits Utilization Matrix (Live Formulas)").font = FONT_SUBTITLE
+    row += 1
+    row = _write_table_header(
+        ws, row,
+        ["Category", "Limit Name", "Existing (INR Cr)", "Proposed (INR Cr)", "Post-Deal Exposure (INR Cr)", "Policy Limit (INR Cr)", "Utilization (%)", "Headroom (INR Cr)", "Limit Status", "Status Label", "Clause Citation / Notes"],
+    )
+    all_limit_checks = [*pr.regulatory_checks, *pr.internal_limit_checks, *pr.exposure_checks]
+    limit_status_ranges: list[str] = []
+    if all_limit_checks:
+        exp_start = row
+        for exp in all_limit_checks:
+            st_l = exp.status.value
+            _style_cell(ws.cell(row, 1, exp.category), font=FONT_BOLD, align="center")
+            _style_cell(ws.cell(row, 2, exp.limit_name), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 3, exp.existing_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 4, exp.proposed_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 5, f"=C{row}+D{row}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 6, exp.limit_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
+            _style_cell(ws.cell(row, 7, f'=IF(F{row}<=0,"N/A",E{row}/F{row}*100)'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
+            _style_cell(ws.cell(row, 8, f"=F{row}-E{row}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+            if st_l == PolicyResult.MANUAL_REVIEW.value:
+                _style_cell(ws.cell(row, 9, "MANUAL_REVIEW"), font=FONT_WARN, fill=PROVENANCE_FILLS["MANUAL_REVIEW"], align="center")
+            else:
+                _style_cell(ws.cell(row, 9, f'=IF(E{row}>F{row},"FAIL","PASS")'), font=FONT_BOLD, fill=PROVENANCE_FILLS.get(st_l), align="center")
+            _style_cell(ws.cell(row, 10, exp.status_label or st_l), font=FONT_BOLD, fill=PROVENANCE_FILLS.get(st_l), align="center")
+            _style_cell(ws.cell(row, 11, f"{exp.clause_citation or ''} | {exp.reason}"))
+            row += 1
+        exp_end = row - 1
+        limit_status_ranges.append(f"I{exp_start}:I{exp_end}")
+        _style_cell(ws.cell(row, 2, "Aggregate Proposed / Existing Check"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 3, f"=SUM(C{exp_start}:C{exp_end})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        _style_cell(ws.cell(row, 4, f"=AVERAGE(D{exp_start}:D{exp_end})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        row += 2
+    else:
+        _style_cell(ws.cell(row, 1, "No exposure limits supplied (N/A — MISSING_FIELD)"), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"])
+        row += 2
+
+    # Policy Gate Rollup using live COUNTIF + IF formulas across Rules, Qualitative, Regulatory & Internal checks
     ws.cell(row, 1, "Policy Gate Rollup (Live Excel COUNTIF Formulas)").font = FONT_SUBTITLE
     row += 1
     status_range = f"I{rule_start}:I{rule_end}"
     count_rows = {}
     for label, target in (("PASS Count", "PASS"), ("FAIL Count", "FAIL"), ("CONDITIONAL Count", "CONDITIONAL"), ("MANUAL_REVIEW Count", "MANUAL_REVIEW")):
         _style_cell(ws.cell(row, 1, label), font=FONT_BOLD)
-        _style_cell(ws.cell(row, 2, f'=COUNTIF({status_range},"{target}")'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], align="right")
+        parts = [f'COUNTIF({status_range},"{target}")'] + [f'COUNTIF({rng},"{target}")' for rng in limit_status_ranges]
+        _style_cell(ws.cell(row, 2, "=" + "+".join(parts)), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], align="right")
         count_rows[target] = f"B{row}"
         row += 1
 
@@ -661,55 +1000,81 @@ def _build_policy_sheet(ws, bundle: CaseDeliverableBundle) -> dict[str, str]:
     refs["policy_overall_status"] = f"'Policy_Compliance_Limits'!B{row}"
     row += 2
 
-    # Exposure Limits & Headroom Matrix (live formulas)
-    ws.cell(row, 1, "Exposure Limits, Utilization & Headroom (Live Formulas)").font = FONT_SUBTITLE
-    row += 1
-    row = _write_table_header(
-        ws, row,
-        ["Limit Category", "Existing (INR Cr)", "Proposed (INR Cr)", "Post-Deal Exposure (INR Cr)", "Policy Limit (INR Cr)", "Utilization (%)", "Headroom (INR Cr)", "Limit Status", "Notes"],
-    )
-    if pr.exposure_checks:
-        exp_start = row
-        for exp in pr.exposure_checks:
-            _style_cell(ws.cell(row, 1, exp.limit_name), font=FONT_BOLD)
-            _style_cell(ws.cell(row, 2, exp.existing_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 3, exp.proposed_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 4, f"=B{row}+C{row}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 5, exp.limit_cr), fill=PROVENANCE_FILLS["EXTRACTED"], num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 6, f'=IF(E{row}<=0,"N/A",D{row}/E{row}*100)'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="0.00", align="right")
-            _style_cell(ws.cell(row, 7, f"=E{row}-D{row}"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
-            _style_cell(ws.cell(row, 8, f'=IF(D{row}>E{row},"FAIL","PASS")'), font=FONT_BOLD, fill=PROVENANCE_FILLS.get(exp.status.value), align="center")
-            _style_cell(ws.cell(row, 9, exp.reason))
+    # Stop-Loss Monitoring & Approval Routing
+    if pr.stop_loss_monitoring:
+        sl = pr.stop_loss_monitoring
+        ws.cell(row, 1, "Stop-Loss & Management Action Trigger (MAT) Monitoring (Live Formulas)").font = FONT_SUBTITLE
+        row += 1
+        row = _write_table_header(ws, row, ["Parameter", "Value", "Unit", "Clause / Rule"])
+        acq_r = row
+        _style_cell(ws.cell(row, 1, "Acquisition / Cap Price"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, sl.get("acquisition_price") if sl.get("acquisition_price") is not None else "N/A"), num_format="#,##0.00" if sl.get("acquisition_price") is not None else None, align="right")
+        _style_cell(ws.cell(row, 3, "INR/share"), align="center")
+        _style_cell(ws.cell(row, 4, sl.get("clause_citation", "")))
+        row += 1
+        slp_r = row
+        _style_cell(ws.cell(row, 1, "Stop-Loss Threshold (%)"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, sl.get("stop_loss_pct", 5.0)), num_format="0.00", align="right")
+        _style_cell(ws.cell(row, 3, "%"), align="center")
+        _style_cell(ws.cell(row, 4, sl.get("rule_text", "")))
+        row += 1
+        buf_r = row
+        _style_cell(ws.cell(row, 1, "Stop-Loss Buffer per Share"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, f'=IF(B{acq_r}="N/A","N/A",B{acq_r}*(B{slp_r}/100))'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        _style_cell(ws.cell(row, 3, "INR/share"), align="center")
+        _style_cell(ws.cell(row, 4, "5% = Rs 35.00/share on Rs 700.00"))
+        row += 1
+        _style_cell(ws.cell(row, 1, "Stop-Loss Trigger Price"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, f'=IF(B{acq_r}="N/A","N/A",B{acq_r}-B{buf_r})'), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
+        _style_cell(ws.cell(row, 3, "INR/share"), align="center")
+        _style_cell(ws.cell(row, 4, "Breach triggers stop-loss action"))
+        row += 1
+        _style_cell(ws.cell(row, 1, "MAT Utilization Escalation Threshold"), font=FONT_BOLD)
+        _style_cell(ws.cell(row, 2, sl.get("mat_utilization_threshold_pct", 80.0)), num_format="0.00", align="right")
+        _style_cell(ws.cell(row, 3, "%"), align="center")
+        _style_cell(ws.cell(row, 4, f"Escalate to {sl.get('escalate_to', 'Investment Committee')}"))
+        row += 2
+
+    if pr.approval_routing:
+        ar = pr.approval_routing
+        ws.cell(row, 1, "Governance & Approval Routing").font = FONT_SUBTITLE
+        row += 1
+        for k, v in (
+            ("Recommending Committee", ar.get("recommending_committee", "")),
+            ("Final Approver", ar.get("final_approver", "CFO")),
+            ("Deviation Power", ar.get("deviation_power", "")),
+            ("Alternate Authority", ar.get("alternate_authority", "")),
+            ("Routing Summary", ar.get("routing_summary", "")),
+            ("Clause Citation", ar.get("clause_citation", "")),
+        ):
+            _style_cell(ws.cell(row, 1, k), font=FONT_BOLD)
+            _style_cell(ws.cell(row, 2, v))
             row += 1
-        exp_end = row - 1
-        _style_cell(ws.cell(row, 1, "Aggregate Proposed / Existing Check"), font=FONT_BOLD)
-        _style_cell(ws.cell(row, 2, f"=SUM(B{exp_start}:B{exp_end})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
-        _style_cell(ws.cell(row, 3, f"=AVERAGE(C{exp_start}:C{exp_end})"), font=FONT_FORMULA, fill=PROVENANCE_FILLS["CALCULATED"], num_format="#,##0.00", align="right")
-    else:
-        _style_cell(ws.cell(row, 1, "No exposure limits supplied (N/A — MISSING_FIELD)"), font=FONT_WARN, fill=PROVENANCE_FILLS["MISSING_FIELD"])
 
     _autofit(ws)
     return refs
 
 
 def _build_sources_sheet(ws, bundle: CaseDeliverableBundle) -> None:
-    """Populate Sources_Lineage with document registry, verified claims & formula lineage, and overrides."""
-    row = _banner(ws, "Sources, Verified Claims & Formula Lineage", bundle, max_col=12)
+    """Populate Sources_Lineage with full file-level metadata, verified claims & formula lineage, and overrides."""
+    row = _banner(ws, "Sources, Verified Claims & Formula Lineage", bundle, max_col=14)
 
-    # Part A: Document Registry
+    # Part A: Document Registry (all 8 required file-level metadata fields + tier/OCR/reference status)
     ws.cell(row, 1, "Part A — Document Ingestion Registry").font = FONT_SUBTITLE
     row += 1
     row = _write_table_header(
         ws, row,
-        ["Doc ID", "Filename", "Tier", "Tier Label", "Owner", "Confidentiality", "Version Date", "Retrieval TS", "Pages", "OCR Pages", "SHA-256"],
+        ["Document ID", "File Name", "Document Type", "Version / Date", "Source Owner", "Confidentiality", "SHA-256 Checksum", "Ingestion Timestamp", "Tier", "Tier Label", "Retrieval TS", "Pages", "OCR Pages", "Reference-Only"],
     )
     for d in bundle.documents:
         vals = [
-            d["doc_id"], d["filename"], d["source_tier"], d["tier_label"],
-            d["source_owner"] or "N/A", d["confidentiality_level"], d["version_date"] or "N/A",
-            d["retrieval_ts"] or "N/A", d["page_count"] or "N/A",
+            d["doc_id"], d["filename"], d.get("document_type") or "N/A",
+            d["version_date"] or "N/A", d["source_owner"] or "N/A",
+            d["confidentiality_level"], d["sha256"], d.get("ingestion_ts") or "N/A",
+            d["source_tier"], d["tier_label"], d["retrieval_ts"] or "N/A",
+            d["page_count"] or "N/A",
             ",".join(str(p) for p in d["ocr_pages"]) if d["ocr_pages"] else "None",
-            d["sha256"],
+            "YES (Format Ref Only)" if d.get("is_reference_only") else "NO",
         ]
         for ci, v in enumerate(vals, start=1):
             _style_cell(ws.cell(row, ci, v))
@@ -721,13 +1086,14 @@ def _build_sources_sheet(ws, bundle: CaseDeliverableBundle) -> None:
     row += 1
     row = _write_table_header(
         ws, row,
-        ["Claim ID", "Owner Agent", "Tag", "Scope", "Statement", "Value", "Unit", "Period", "Formula", "Inputs", "Citations", "Confidence"],
+        ["Claim ID", "Owner Agent", "Tag", "Provenance Label", "Scope", "Statement", "Value", "Unit", "Period", "Formula", "Inputs", "Citations", "Confidence"],
     )
     for vc in bundle.verified_claims:
         lin = vc.calc_lineage or {}
         val_disp = json.dumps(vc.value) if isinstance(vc.value, (dict, list)) else (vc.value if vc.value is not None else "N/A")
+        prov_lbl = vc.audit_metadata.get("provenance_label") or ("[System Calculation]" if vc.claim_type == "CALCULATED" else ("[AI Narrative]" if vc.claim_type == "AI_SYNTHESIS" else "[Verified Fact]"))
         vals = [
-            vc.id, vc.owner_agent, vc.claim_type, vc.scope, vc.statement,
+            vc.id, vc.owner_agent, vc.claim_type, prov_lbl, vc.scope, vc.statement,
             val_disp, vc.unit or "N/A", vc.period or "N/A",
             lin.get("formula", "N/A"),
             json.dumps(lin.get("inputs")) if lin.get("inputs") else "N/A",
@@ -869,6 +1235,8 @@ def _build_dashboard_sheet(
         ("Issuer", bundle.issuer),
         ("Deliverable Version", f"v{bundle.version}"),
         ("Case Status", bundle.case_status),
+        ("Decision-Support Boundary", "DRISHTI provides decision-support only — zero automated final investment approval or execution."),
+        ("Layout & Formula Reference Template", bundle.reference_templates.get("excel_template", "N/A") + " (Layout/Formula Reference Only)"),
         ("Generated At (UTC)", bundle.generated_at),
         ("Verified Claims Count", len(bundle.verified_claims)),
         ("Escalated Claims Count (Excluded)", len(bundle.escalated_claims)),
