@@ -1,5 +1,7 @@
 # DRISHTI — AI-Powered IPO Note, Investment Working & Policy Compliance Platform (AU Bank DCM)
 
+How to deploy :: https://share.gemini.google/mBQSsnD02Saf
+
 An auditable, human-in-the-loop AI decision-support workbench built for **AU Bank's Debt Capital Markets (DCM)** team, calibrated on the **Tonbo Imaging India Limited — Mainboard IPO** clean reference case and reusable across **Mainboard** and **SME** IPOs.
 
 Combining a **LangGraph 10-agent pipeline**, **deterministic Python financial/valuation/policy engines**, **6-tier source-hierarchy conflict detection**, and an isolated **4-check Blind Auditor**, DRISHTI transforms Red Herring Prospectuses (RHPs), anchor intimations, exchange filings, market snapshots, and scanned Investment Policy documents into versioned **IPO Workings (`Tonbo_IPO_Working.xlsx`)**, **Draft IC Notes (`Tonbo_IC_Note_Draft.docx` / `.pdf`)**, **Exception Reports (`Tonbo_Exception_Report.xlsx` / `.pdf` / `.json`)**, and an **Immutable Audit Trail (`Tonbo_Audit_Trail.json` / `.csv`)**.
